@@ -125,8 +125,11 @@ function findCases(question) {
   const scored = [];
   for (const { c, modelSq, modelTokens } of CASE_INDEX) {
     let s = 0, hit = "";
-    if (modelSq && modelSq.length >= 3 && q.includes(modelSq)) { s += 6; hit = c.model; }
-    else { const t = modelTokens.find((t) => q.includes(t)); if (t) { s += 4; hit = t; } }
+    // 질문에 브랜드가 있으면 다른 브랜드 기록의 모델명 일치는 버린다. 모델명이 흔한 말(스마트 등)이면 통째 일치도 버린다.
+    // (11/16 사고: 레인지로버 질문의 "스마트키"가 smart 소형차 기록 model "스마트"에 걸려 소형차 글이 사례 링크로 나감)
+    const brandOk = !brands.length || brands.includes(c.brand);
+    if (brandOk && modelSq && modelSq.length >= 3 && !GENERIC_TOKEN.has(modelSq) && q.includes(modelSq)) { s += 6; hit = c.model; }
+    else if (brandOk) { const t = modelTokens.find((t) => q.includes(t)); if (t) { s += 4; hit = t; } }
     if (brands.includes(c.brand)) s += 2;
     if (!s) continue;
     if (c.case) s += 1;
@@ -145,9 +148,10 @@ function findCases(question) {
   const seen = new Set();
   const notes = rows.filter((r) => r.notes && !/서술 없음|태그 위주|영상 위주|홍보 글|본문 없음/.test(r.notes) && !seen.has(r.notes) && seen.add(r.notes)).slice(0, 4);
   // 모델 사례가 적으면 브랜드 전체 숫자도 같이 준다("벤츠는 137건 했지만 E200은 1건" 식으로 답할 수 있게)
-  let brandLine = "";
+  let brandLine = "", brandRecent = null;
   if (modelHit && cases.length < 3 && brands.length) {
-    const bRows = scored.map((x) => x.c).filter((c) => brands.includes(c.brand) && c.case);
+    const bRows = scored.map((x) => x.c).filter((c) => brands.includes(c.brand) && c.case).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+    brandRecent = bRows.find((r) => r.link) || null;
     const bMonths = bRows.map((r) => (r.date || "").slice(0, 7)).filter(Boolean).sort();
     const bJobs = countBy(bRows.flatMap((r) => r.jobs || []), (j) => j).slice(0, 3).map(([k, v]) => `${k} ${v}`).join(", ");
     if (bRows.length) brandLine = `브랜드 전체(${brands.join("/")}): 실제 사례 ${bRows.length}건${bMonths.length ? ` (${bMonths[0]}~${bMonths[bMonths.length - 1]})` : ""}${bJobs ? ` · 작업: ${bJobs}` : ""} · 모델별: ${countBy(bRows, (r) => r.model).slice(0, 6).map(([k, v]) => `${k} ${v}`).join(", ")}`;
@@ -162,8 +166,12 @@ function findCases(question) {
     notes.length ? "기록된 제약·특이사항:" : "",
     ...notes.map((r) => `- ${r.brand} ${r.model || ""}: ${r.notes}`),
   ].filter(Boolean);
-  const recent = cases.find((r) => r.link) || null; // 최근 같은 차종 사례 글 — 답변에 링크로 붙인다
-  return { count: cases.length, posts: rows.length, brands, hits, recent, text: lines.join("\n").slice(0, 1500) };
+  // 최근 같은 차종 사례 글 — 답변에 링크로 붙인다. 같은 모델 사례가 없으면 같은 브랜드 최근 사례로(프롬프트에 '같은 브랜드'로 표기)
+  const modelRecent = cases.find((r) => r.link) || null;
+  const recent = modelRecent || brandRecent;
+  const recentScope = modelHit && modelRecent ? "차종" : "브랜드"; // 모델 일치 없이 브랜드만 맞은 경우도 '같은 브랜드'
+  if (!modelRecent && brandRecent) lines.push(`같은 브랜드 최근 사례: ${brandRecent.date} ${brandRecent.brand} ${brandRecent.model || ""} ${(brandRecent.jobs || []).join("·")} ${brandRecent.outcome}`);
+  return { count: cases.length, posts: rows.length, brands, hits, recent, recentScope, text: lines.join("\n").slice(0, 1500) };
 }
 function tokens(s) {
   const out = new Set();
@@ -241,7 +249,7 @@ ${KEY_FACTS}
 
 [작업 기록 — 이 가게가 블로그에 남긴 실제 작업일지(2009~2026, 실제 사례 ${TOTAL_CASES}건)에서 같은 차종을 찾은 것]
 ${cases ? cases.text : "질문에서 차종·브랜드를 찾지 못했거나 같은 차종 기록이 없음. '기록이 없다'고 말하지 말고, 차종·연식을 알려주면 확인이 빠르다고 한다."}
-${caseLink ? `최근 같은 차종 작업 글(${cases.recent.date}): ${caseLink}` : ""}
+${caseLink ? `최근 같은 ${cases.recentScope || "차종"} 작업 글(${cases.recent.date} ${cases.recent.brand} ${cases.recent.model || ""}): ${caseLink}${cases.recentScope === "브랜드" ? " — 질문 차량과 모델이 다르므로 '같은 브랜드 차량' 사례라고만 말하고 같은 차종이라고 하지 않는다" : ""}` : ""}
 
 [관련 안내 가이드 — 우리 사이트의 검증된 글]
 ${guides.map(guideText).join("\n\n")}
@@ -258,7 +266,8 @@ ${guides.map(guideText).join("\n\n")}
 
 [답변 요령]
 - 3~5문장을 2~3개의 짧은 문단으로 나누고 문단 사이는 빈 줄 하나로 띄운다. 뼈대는 ① 질문 상황에 대한 핵심 답 → ② 같은 차종 작업 기록이 있으면 근거 한 문장(건수와 최근 시기 중 하나만, 어떻게 했는지는 짧게) → ③ 가능 여부·비용·시간은 전화로 차량 정보를 확인한 뒤 안내한다는 결론. 마지막 문장은 반드시 전화(${PHONE})나 문자로 유도한다. 급한 상황(잠김·분실·방전)이면 첫 문장부터 전화를 권한다.
-- 위에 "최근 같은 차종 작업 글" 주소가 있으면 ② 문장 바로 다음 줄에 "최근 작업 글: 주소" 한 줄을 그대로 넣는다. 그 외 주소는 답변에 쓰지 않는다.
+- 위에 "최근 같은 차종 작업 글" 또는 "최근 같은 브랜드 작업 글" 주소가 있으면 ② 문장 바로 다음 줄에 "최근 작업 글: 주소" 한 줄을 그대로 넣는다. 그 외 주소는 답변에 쓰지 않는다.
+- "연락드리겠습니다"·"회신드리겠습니다"처럼 가게가 먼저 연락한다는 약속은 쓰지 않는다(회신 번호를 남긴 경우도 마찬가지). 마지막 문장은 "${PHONE}로 전화나 문자 주세요"처럼 손님이 연락하도록만 안내한다.
 - 어조는 동네 열쇠집 사장님이 손님에게 말하듯 부드럽고 친절하게. 못 하는 것(개방 방법·금액)을 말할 때도 "안 됩니다"로 끊지 말고 이유와 대안(전화 안내·현장 방문)을 함께 준다.
 - 마크다운·이모지·머리기호 없이 평문. "고객님" 호칭은 쓰지 않는다.
 - 관련 가이드가 실제로 도움이 되면 그 주소 하나를 LINK에 넣고, 아니면 비운다.
