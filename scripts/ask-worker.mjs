@@ -103,7 +103,7 @@ const CASES = fs.existsSync(WORKLOG)
 const TOTAL_CASES = CASES.filter((c) => c.case).length;
 const squash = (s) => norm(s).replace(/[\s\-_.·/()]/g, "");
 const BRAND_ALIAS = {
-  현대: ["현대"], 기아: ["기아"], 제네시스: ["제네시스", "genesis"], 쉐보레: ["쉐보레", "쉐비", "대우", "chevrolet", "gm대우"], 르노삼성: ["르노삼성", "르노", "삼성차", "삼성자동차", "renault"], 쌍용: ["쌍용", "kgm"],
+  현대: ["현대"], 기아: ["기아"], 제네시스: ["제네시스", "genesis"], 쉐보레: ["쉐보레", "쉐비", "대우", "chevrolet", "gm대우"], 르노삼성: ["르노삼성", "르노", "삼성차", "삼성자동차", "renault", "xm3", "qm3", "qm5", "qm6", "sm3", "sm5", "sm6", "sm7"], 쌍용: ["쌍용", "kgm"],
   벤츠: ["벤츠", "메르세데스", "benz", "mercedes"], BMW: ["bmw", "비엠더블유", "비엠"], 미니: ["미니쿠퍼", "mini"], 아우디: ["아우디", "audi"], 폭스바겐: ["폭스바겐", "폭바", "volkswagen"], 볼보: ["볼보", "volvo"],
   렉서스: ["렉서스", "lexus"], 토요타: ["토요타", "도요타", "toyota"], 혼다: ["혼다", "honda"], 닛산: ["닛산", "nissan"], 인피니티: ["인피니티", "infiniti"], 푸조: ["푸조", "peugeot"], 시트로엥: ["시트로엥", "citroen"],
   지프: ["지프", "jeep"], 크라이슬러: ["크라이슬러", "chrysler"], 닷지: ["닷지", "dodge"], 포드: ["포드", "ford"], 링컨: ["링컨", "lincoln"], 캐딜락: ["캐딜락", "cadillac"], 재규어: ["재규어", "jaguar"], 랜드로버: ["랜드로버", "레인지로버", "landrover"],
@@ -315,7 +315,10 @@ function guard(reply, flag, caseLink = "") {
 
 // ---------- 처리 ----------
 async function handle(q) {
-  const guides = findGuides(q.question);
+  let guides = findGuides(q.question);
+  // 질문한 페이지가 가이드 글이면 그 글을 맨 앞에 둔다(예: /guide/renault 에서 "XM3"만 적은 질문)
+  const pageGuide = POSTS.find((p) => q.page === `/guide/${p.slug}`);
+  if (pageGuide) guides = [pageGuide, ...guides.filter((g) => g.slug !== pageGuide.slug)].slice(0, 3);
   const cases = findCases(q.question);
   const caseLink = cases ? await caseLinkOf(cases.recent) : "";
   let raw;
