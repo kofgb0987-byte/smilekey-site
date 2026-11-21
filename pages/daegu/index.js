@@ -7,7 +7,6 @@ import {
   getDaeguViewMap,
   getDaeguLikeMap,
   getDaeguCommentCountMap,
-  topDaeguViewIdsWeekly,
   getDaeguWeeklyViewMap,
 } from "../../lib/redis";
 
@@ -17,6 +16,7 @@ import {
 //   전부 2회로 동점인 날 다섯 개가 다 🔥🔥🔥가 되는 것 방지.
 const HOT_MAX = 5;
 const HOT_MIN_VIEWS = 2;
+const POPULAR_MAX_AGE_DAYS = 14; // 주간 인기글에 올릴 수 있는 글의 최대 나이(발행일 기준)
 function buildHotMap(items, weeklyMap) {
   const ranked = items
     .map((it) => ({ id: it.id, views: weeklyMap[it.id] || 0 }))
@@ -84,25 +84,24 @@ export async function getStaticProps() {
   const viewMap = await getDaeguViewMap(items.map((it) => it.id));
   const likeMap = await getDaeguLikeMap(items.map((it) => it.id));
   const commentMap = await getDaeguCommentCountMap(items.map((it) => it.id));
-  const byId = new Map(items.map((it) => [it.id, it]));
-  // 주간 상위 글은 최신 50개 목록 밖의 옛 글인 경우가 대부분(네이버 유입 글이 8~9월 글)이라
-  // 목록으로 거르지 말고 글을 직접 읽는다. 2026-10-23까지는 전부 걸러져 섹션이 늘 비어 있었다.
+  // 주간 인기글 = 최근 7일 조회 상위 중 "최근 POPULAR_MAX_AGE_DAYS일 안에 발행된 글"만.
+  // 검색 유입으로 8월 글(이미 끝난 행사)이 1위에 뜨던 문제(2026-11-22 지적) — 옛 글은 조회가 많아도 제외.
+  // 최신 50개 목록이 이 기간을 넉넉히 덮으므로 목록 안에서만 고른다.
   const weeklyMap = await getDaeguWeeklyViewMap(7); // 목록 전체 핫지수 + 인기글 후보 공용
-  const candidates = await topDaeguViewIdsWeekly(10, 7, weeklyMap);
-  const popularRaw = await Promise.all(
-    candidates.map(async ({ id, views }) => {
-      const post = byId.get(id) || (await getDaeguPost(id));
-      if (!post || !post.title) return null; // 삭제된 글은 제외
-      return {
-        id,
-        views,
-        title: post.title,
-        date: post.date || "", // 인기글도 목록처럼 발행일이 보이게
-        likes: likeMap[id] ?? (await getDaeguLikeMap([id]))[id] ?? 0,
-      };
-    })
-  );
-  const popular = popularRaw.filter(Boolean).slice(0, 3);
+  const cutoff = new Date(Date.now() + 9 * 60 * 60 * 1000 - POPULAR_MAX_AGE_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10); // KST 기준 "YYYY-MM-DD"
+  const popular = items
+    .filter((it) => (weeklyMap[it.id] || 0) > 0 && (it.date || "") >= cutoff)
+    .map((it) => ({
+      id: it.id,
+      views: weeklyMap[it.id],
+      title: it.title,
+      date: it.date || "", // 인기글도 목록처럼 발행일이 보이게
+      likes: likeMap[it.id] || 0,
+    }))
+    .sort((a, b) => b.views - a.views || (a.date < b.date ? 1 : -1)) // 동점이면 최신 글 먼저
+    .slice(0, 3);
 
   return {
     props: { items, viewMap, likeMap, commentMap, popular, hotMap: buildHotMap(items, weeklyMap) },
