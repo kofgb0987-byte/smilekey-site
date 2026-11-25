@@ -112,6 +112,30 @@ function runClaude(prompt) {
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
+// ---------- 인스타그램 ----------
+// 새 글이 발행되면 카드 묶음으로 올린다(scripts/daegu-ig.mjs). 계정이 연결돼 있을 때만 돌고,
+// 여기서 실패해도 사이트 발행 결과는 바꾸지 않는다.
+function postInstagram(id) {
+  const script = path.join(HERE, "daegu-ig.mjs");
+  const social = path.resolve(ROOT, "..", "infra", "daegu-social.env");
+  if (!existsSync(script) || !existsSync(social)) return Promise.resolve("계정 미연결");
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, "--id", id, "--model", model], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const timer = setTimeout(() => { child.kill(); resolve("시간 초과"); }, 600000);
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.stderr.on("data", (d) => (out += d.toString("utf8")));
+    child.on("error", (e) => { clearTimeout(timer); resolve(`실행 실패: ${e.message}`); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const m = out.match(/^IG_RESULT (.+)$/m);
+      const res = code === 0 && m ? m[1] : `실패: ${out.trim().split("\n").slice(-2).join(" | ").slice(0, 300)}`;
+      log(`인스타: ${res}`);
+      resolve(res);
+    });
+  });
+}
+
 // ---------- 본체 ----------
 async function main() {
   const t0 = Date.now();
@@ -186,7 +210,8 @@ async function main() {
     });
     if (saved.published) {
       log(`발행 완료: ${saved.title} id=${saved.id} isNew=${saved.isNew} ${Date.now() - t0}ms`);
-      return { ok: true, id: saved.id, title: saved.title, isNew: saved.isNew, attempts };
+      const ig = saved.isNew ? await postInstagram(saved.id) : "새 글 아님";
+      return { ok: true, id: saved.id, title: saved.title, isNew: saved.isNew, ig, attempts };
     }
     if (saved.skipped) {
       log(`서버 스킵: ${saved.reason}`);
