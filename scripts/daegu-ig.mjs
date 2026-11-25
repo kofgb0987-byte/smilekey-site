@@ -103,7 +103,11 @@ function buildPrompt(post) {
 - cover: 표지 제목. 2~3줄, 줄바꿈은 \\n 으로, 한 줄은 띄어쓰기 포함 9자 이내. 핵심 사실 하나를 신문 제목처럼.
 - highlight: cover 안에 그대로 들어 있는 낱말이나 구절 하나(색으로 강조할 부분, 행사 이름·숫자·핵심 낱말).
 - sub: 표지 아래 한 줄. 28자 이내(언제·어디서 같은 핵심).
-- points: 3~4개. 각 {"kicker": 10자 이내 꼬리표(예: "언제", "어디서", "얼마", "달라지는 점"), "text": 55자 이내 한두 문장}. text 안에서 가장 중요한 낱말이나 숫자 한 곳을 [[ ]] 로 감싼다.
+- points: 3~4개. 각 {"kicker": 10자 이내 꼬리표(예: "언제", "어디서", "얼마", "달라지는 점"), "text": 본문}.
+  - 한 장에는 읽는 사람이 얻어 가는 정보 하나만 담는다(언제·어디서·무슨 일·얼마·어떻게 하면 되는지·무엇이 달라지는지). 서로 다른 이야기 두 개를 한 장에 넣지 않는다.
+  - "아직 알려지지 않았다", "확인되지 않았다"처럼 모른다는 말만으로 한 장을 만들지 않는다. 보도마다 엇갈리는 숫자는 한 장의 주제로 삼지 않는다. 쓸 만한 정보가 3개뿐이면 3장만 만든다.
+  - text 는 2~4줄. 줄바꿈은 \\n 으로 직접 넣는다. 한 줄은 띄어쓰기 포함 12자 이내, 뜻이 이어지는 말 덩어리 단위로 끊는다(낱말 중간, 꾸미는 말과 꾸밈 받는 말 사이, 숫자와 단위 사이에서 끊지 않는다). 문장이 둘이면 문장이 끝나는 곳에서 줄을 바꾼다. 전체 50자 이내.
+  - 강조: text 에서 그 장의 핵심 정보(날짜·시간·장소·숫자·금액·이름) 한 곳만 [[ ]] 로 감싼다. "아직", "꼭", "바로" 같은 부사나 서술어는 강조하지 않는다. 강조할 핵심 정보가 없으면 감싸지 않는다. [[ ]] 안에서는 줄을 바꾸지 않는다.
 - caption: 인스타 본문. 2~4줄, 줄마다 한 문장. 첫 줄은 표지와 같은 핵심. 해시태그·주소(URL) 넣지 않는다.
 - hashtags: 6~8개, "#" 없이 낱말만. 대구 관련 + 글 주제. 띄어쓰기 없는 낱말.
 
@@ -121,7 +125,7 @@ const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
 
 function normalizeCards(obj, post) {
   const points = (Array.isArray(obj?.points) ? obj.points : [])
-    .map((p) => ({ kicker: clip(oneLine(p?.kicker), 14), text: clip(oneLine(p?.text), 80) }))
+    .map((p) => ({ kicker: clip(oneLine(p?.kicker), 14), text: clip(String(p?.text || "").replace(/\\n/g, "\n").split("\n").map(oneLine).filter(Boolean).slice(0, 5).join("\n"), 90) }))
     .filter((p) => p.text).slice(0, 4);
   if (!obj?.cover || points.length < 2) return null;
   const tags = (Array.isArray(obj.hashtags) ? obj.hashtags : [])
@@ -254,8 +258,8 @@ h1 em{font-style:normal;color:${hl}}
 .grow{flex:1;display:flex;flex-direction:column;justify-content:center;min-height:0}
 .center{align-items:center;text-align:center}
 .kicker{align-self:flex-start;background:#111;color:#fff;font-size:44px;font-weight:900;padding:12px 26px;border-radius:14px;margin-bottom:46px}
-.text{font-size:76px;line-height:1.38;font-weight:800;letter-spacing:-2px}
-.text b{font-weight:900;background:linear-gradient(transparent 58%,${serious ? "#D9DDE3" : YELLOW} 58%)}
+.text{font-size:76px;line-height:1.38;font-weight:800;letter-spacing:-2px;white-space:pre-line;text-wrap:balance}
+.text b{font-weight:900;white-space:nowrap;background:linear-gradient(transparent 60%,${serious ? "#D9DDE3" : YELLOW} 58%)}
 .cta1{font-size:52px;font-weight:700;color:#555}
 .cta2{margin:22px 0 30px;font-size:128px;font-weight:900;letter-spacing:-4px;background:linear-gradient(transparent 60%,${serious ? "#D9DDE3" : YELLOW} 60%)}
 .cta3{font-size:54px;font-weight:900;color:${serious ? "#2B2F36" : accent}}
