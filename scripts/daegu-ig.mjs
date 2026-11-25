@@ -12,7 +12,7 @@
 // 계정: infra/daegu-social.env 의 DAEGU_PAGE_ID / DAEGU_PAGE_TOKEN / DAEGU_IG_USER_ID
 //       (없으면 카드만 만들고 끝낸다)
 // 결과: infra/daegu-ig/<날짜>-<id 앞 8자>/ c01..cNN.png, cards.json, caption.txt, posted.json
-// 사진은 쓰지 않는다(언론사 사진은 남의 것). 글자 카드만.
+// 사진은 공공기관이 낸 것(대구시·한국관광공사)만 표지에 쓴다. 언론사 사진은 쓰지 않고 글자 표지로 간다.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -70,7 +70,7 @@ async function loadPost(id) {
   if (!flat?.length) throw new Error(`글 없음: ${id}`);
   const post = {};
   for (let i = 0; i < flat.length; i += 2) post[flat[i]] = flat[i + 1];
-  for (const k of ["sections", "tags", "sources"]) { try { post[k] = JSON.parse(post[k]); } catch { post[k] = []; } }
+  for (const k of ["sections", "tags", "sources", "images"]) { try { post[k] = JSON.parse(post[k]); } catch { post[k] = []; } }
   post.id = id;
   return post;
 }
@@ -93,19 +93,21 @@ function runClaude(prompt) {
 
 function buildPrompt(post) {
   return `아래 "대구 소식" 글을 인스타그램 카드 묶음(이미지 여러 장)용 글귀로 줄여라.
+지역 소식 인기 계정처럼 표지는 한눈에 읽히는 굵은 제목으로, 안쪽 장은 짧고 또렷하게 쓴다.
 
 규칙:
 - 글에 적힌 사실만 쓴다. 날짜·시간·장소·금액·숫자는 글에 있는 그대로. 글에 없는 내용, 추측, 과장 금지.
 - 글이 "예정"이라고 한 일을 끝난 일처럼, 끝난 일을 진행 중인 것처럼 바꾸지 않는다.
-- 사건·사고·재난·사망·범죄 글이면 "serious": true 로 하고, 이모지·감탄·흥미 유발 표현 없이 차분하게 쓴다.
-- 광고 말투, 낚시 제목, "꼭 가보세요" 같은 권유 금지. 정보 전달 말투.
-- cover: 표지 제목. 22자 이내, 핵심 사실 하나.
-- sub: 표지 아래 한 줄. 30자 이내(언제·어디서 같은 핵심).
-- points: 3~4개. 각 {"kicker": 12자 이내의 꼬리표(예: "기간", "장소", "입장료", "달라지는 점"), "text": 60자 이내 한두 문장}.
-- caption: 인스타 본문. 2~4줄, 줄마다 한 문장. 해시태그·주소(URL) 넣지 않는다.
+- 사건·사고·재난·사망·범죄 글이면 "serious": true 로 하고, lead 는 빈 문자열, 이모지·감탄·흥미 유발 표현 없이 차분하게 쓴다.
+- lead: 표지 제목 위에 얹는 한 줄. 16자 이내. 누구에게 해당하는 소식인지나 왜 볼 만한지를 말하듯 짧게(예: "수험생이라면 주목", "이번 주말 어디 갈지 고민이라면"). 거짓 긴급함("속보", "충격", "난리")은 쓰지 않는다.
+- cover: 표지 제목. 2~3줄, 줄바꿈은 \\n 으로, 한 줄은 띄어쓰기 포함 9자 이내. 핵심 사실 하나를 신문 제목처럼.
+- highlight: cover 안에 그대로 들어 있는 낱말이나 구절 하나(색으로 강조할 부분, 행사 이름·숫자·핵심 낱말).
+- sub: 표지 아래 한 줄. 28자 이내(언제·어디서 같은 핵심).
+- points: 3~4개. 각 {"kicker": 10자 이내 꼬리표(예: "언제", "어디서", "얼마", "달라지는 점"), "text": 55자 이내 한두 문장}. text 안에서 가장 중요한 낱말이나 숫자 한 곳을 [[ ]] 로 감싼다.
+- caption: 인스타 본문. 2~4줄, 줄마다 한 문장. 첫 줄은 표지와 같은 핵심. 해시태그·주소(URL) 넣지 않는다.
 - hashtags: 6~8개, "#" 없이 낱말만. 대구 관련 + 글 주제. 띄어쓰기 없는 낱말.
 
-JSON 하나만 출력: {"serious":false,"cover":"","sub":"","points":[{"kicker":"","text":""}],"caption":"","hashtags":[""]}
+JSON 하나만 출력: {"serious":false,"lead":"","cover":"","highlight":"","sub":"","points":[{"kicker":"","text":""}],"caption":"","hashtags":[""]}
 
 [글]
 제목: ${post.title}
@@ -114,19 +116,25 @@ JSON 하나만 출력: {"serious":false,"cover":"","sub":"","points":[{"kicker":
 ${(post.sections || []).map((s) => `## ${s.heading}\n${s.body}`).join("\n\n")}`;
 }
 
-const clip = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+const clip = (s, n) => { s = String(s || "").replace(/[ \t]+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
 
 function normalizeCards(obj, post) {
   const points = (Array.isArray(obj?.points) ? obj.points : [])
-    .map((p) => ({ kicker: clip(p?.kicker, 16), text: clip(p?.text, 80) }))
+    .map((p) => ({ kicker: clip(oneLine(p?.kicker), 14), text: clip(oneLine(p?.text), 80) }))
     .filter((p) => p.text).slice(0, 4);
   if (!obj?.cover || points.length < 2) return null;
   const tags = (Array.isArray(obj.hashtags) ? obj.hashtags : [])
     .map((t) => String(t).replace(/[#\s]/g, "")).filter((t) => /^[\p{L}\p{N}_]+$/u.test(t));
+  const serious = !!obj.serious;
+  const cover = clip(String(obj.cover).replace(/\\n/g, "\n").split("\n").map(oneLine).filter(Boolean).slice(0, 3).join("\n"), 40);
+  const highlight = oneLine(obj.highlight);
   return {
-    serious: !!obj.serious,
-    cover: clip(obj.cover, 30),
-    sub: clip(obj.sub || post.hook, 40),
+    serious,
+    lead: serious ? "" : clip(oneLine(obj.lead), 20),
+    cover,
+    highlight: highlight && cover.includes(highlight) ? highlight : "",
+    sub: clip(oneLine(obj.sub || post.hook), 36),
     points,
     caption: String(obj.caption || post.hook || "").replace(/https?:\/\/\S+/g, "").replace(/#\S+/g, "").trim(),
     hashtags: [...new Set(["대구", "대구소식", ...tags])].slice(0, 9),
@@ -155,76 +163,142 @@ function buildCaption(cards, post) {
 }
 
 // ---------- 카드 그리기 ----------
-const PALETTES = [
-  { bg: "#FFF6E9", ink: "#1E1B16", accent: "#E8590C", soft: "#FFE3C2" },
-  { bg: "#EEF6FF", ink: "#14202E", accent: "#1C6DD0", soft: "#D3E6FF" },
-  { bg: "#EFFAF1", ink: "#14251A", accent: "#1F8A4C", soft: "#CFEFD8" },
-  { bg: "#FFF0F3", ink: "#2A1519", accent: "#D6336C", soft: "#FFD6E0" },
-];
-const SERIOUS = { bg: "#F1F2F4", ink: "#1B1D21", accent: "#3B4350", soft: "#DDE0E5" };
+// 모양은 지역 소식 인기 계정들을 따른다: 표지는 사진 + 어두운 바탕 위 굵은 흰 제목(핵심 낱말은 노랑),
+// 왼쪽 위 작은 이름표. 안쪽 장은 흰 바탕에 꼬리표와 굵은 본문.
+const ACCENTS = ["#FF5A1F", "#2F6BFF", "#12A150", "#E0336F", "#7B4DFF"];
+const YELLOW = "#FFE600";
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const mark = (s) => esc(s).replace(/\[\[(.+?)\]\]/g, "<b>$1</b>").replace(/\[\[|\]\]/g, "");
 
-function cardHtml(kind, i, total, pal, d) {
+// 사진은 공공기관이 낸 것만 쓴다(대구시 보도사진, 한국관광공사). 언론사 사진은 쓰지 않는다.
+const OFFICIAL = [[/(^|\.)daegu\.go\.kr$/, "대구시"], [/(^|\.)visitkorea\.or\.kr$/, "한국관광공사"]];
+async function officialPhoto(post) {
+  for (const u of Array.isArray(post.images) ? post.images : []) {
+    try {
+      const q = new URL(u, "https://smilekey.me");
+      if (q.searchParams.get("sig")) continue;
+      const host = new URL(q.searchParams.get("url")).hostname;
+      const hit = OFFICIAL.find(([re]) => re.test(host));
+      if (!hit) continue;
+      const r = await fetch(q, { signal: AbortSignal.timeout(15000) });
+      const type = r.headers.get("content-type") || "";
+      if (!r.ok || !type.startsWith("image/")) continue;
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length < 20000) continue;
+      return { data: `data:${type};base64,${buf.toString("base64")}`, credit: hit[1] };
+    } catch {}
+  }
+  return null;
+}
+
+function cardHtml(kind, i, total, look, d) {
+  const { accent, photo, serious } = look;
   const fontFace = fs.existsSync(FONT) ? `@font-face{font-family:"K";src:url("${pathToFileURL(FONT).href}");font-weight:100 900;}` : "";
-  const body =
-    kind === "cover"
-      ? `<div class="tag">대구 소식 · ${esc(d.date)}</div>
-         <div class="fit grow"><h1>${esc(d.cover)}</h1><p class="sub">${esc(d.sub)}</p></div>
-         <div class="hint">옆으로 넘겨 보기 →</div>`
-      : kind === "point"
-      ? `<div class="num">${String(i).padStart(2, "0")}</div>
-         <div class="fit grow"><div class="kicker">${esc(d.kicker)}</div><p class="text">${esc(d.text)}</p></div>`
-      : `<div class="fit grow center"><p class="cta1">자세한 내용과 출처</p><p class="cta2">${SITE}</p>
-         <p class="cta3">프로필 링크에서 바로 볼 수 있습니다</p></div>`;
+  const hl = serious ? "#FFFFFF" : YELLOW;
+  let coverTitle = esc(d.cover || "");
+  if (d.highlight) coverTitle = coverTitle.replace(esc(d.highlight), `<em>${esc(d.highlight)}</em>`);
+  coverTitle = coverTitle.replace(/\n/g, "<br>");
+  const badge = `<div class="badge"><i></i>대구 소식</div>`;
+  let body;
+  if (kind === "cover") {
+    body = `<div class="cover ${photo ? "has-photo" : "no-photo"}">
+      ${photo ? `<div class="blur" style="background-image:url('${photo.data}')"></div><div class="shot"><img src="${photo.data}"></div><div class="credit">사진 ${esc(photo.credit)}</div>` : `<div class="glow"></div>`}
+      <div class="shade"></div>
+      ${badge}<div class="date">${esc(d.date)}</div>
+      <div class="head"><div class="fit">
+        ${d.lead ? `<div class="lead">${esc(d.lead)}</div>` : ""}
+        <h1>${coverTitle}</h1>
+        <p class="sub">${esc(d.sub)}</p>
+      </div></div>
+      <div class="swipe">넘겨서 보기 ›</div>
+    </div>`;
+  } else if (kind === "point") {
+    body = `<div class="inner">
+      <div class="top"><span class="mini">${esc(look.title)}</span><span class="pg">${i} / ${total - 2}</span></div>
+      <div class="fit grow"><div class="kicker">${esc(d.kicker)}</div><p class="text">${mark(d.text)}</p></div>
+      <div class="foot"><span><i></i>대구 소식</span><span>${esc(HANDLE ? "@" + HANDLE : "")}</span></div>
+    </div>`;
+  } else {
+    body = `<div class="inner end">
+      <div class="fit grow center"><p class="cta1">자세한 내용과 출처는</p><p class="cta2">프로필 링크</p>
+      <p class="cta3">${SITE}</p><p class="cta4">대구 소식을 매일 정리해 올립니다<br>저장해 두면 다시 보기 편해요</p></div>
+      <div class="foot"><span><i></i>대구 소식</span><span>${esc(HANDLE ? "@" + HANDLE : "")}</span></div>
+    </div>`;
+  }
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 ${fontFace}
 *{box-sizing:border-box;margin:0;padding:0}
-body{width:${CW}px;height:${CH}px;background:${pal.bg};color:${pal.ink};font-family:"K","Malgun Gothic",sans-serif;word-break:keep-all;overflow:hidden}
-.wrap{width:100%;height:100%;padding:96px 88px 84px;display:flex;flex-direction:column;position:relative}
-.wrap:before{content:"";position:absolute;left:0;top:0;width:100%;height:22px;background:${pal.accent}}
-.tag{display:inline-block;align-self:flex-start;background:${pal.accent};color:#fff;font-weight:800;font-size:38px;padding:14px 28px;border-radius:999px}
+body{width:${CW}px;height:${CH}px;font-family:"K","Malgun Gothic",sans-serif;word-break:keep-all;overflow:hidden;background:#fff;color:#111}
+i{font-style:normal}
+.cover{position:relative;width:100%;height:100%;background:#0E0F12;color:#fff;overflow:hidden}
+.blur{position:absolute;inset:-60px;background-size:cover;background-position:center;filter:blur(38px) brightness(.55) saturate(1.2)}
+.shot{position:absolute;left:0;top:124px;width:100%;height:608px;overflow:hidden}
+.shot img{width:100%;height:100%;object-fit:cover}
+.glow{position:absolute;inset:0;background:radial-gradient(900px 700px at 85% 8%,${serious ? "#4A5160" : accent} 0%,transparent 62%),radial-gradient(700px 600px at 0% 100%,${serious ? "#2B2F36" : accent + "66"} 0%,transparent 60%),#0E0F12}
+.shade{position:absolute;left:0;right:0;bottom:0;height:${photo ? 640 : 900}px;background:linear-gradient(180deg,transparent 0%,rgba(8,9,11,.82) 42%,rgba(8,9,11,.96) 100%)}
+.badge{position:absolute;left:56px;top:52px;display:flex;align-items:center;gap:14px;font-size:38px;font-weight:900;letter-spacing:-.5px;text-shadow:0 2px 10px rgba(0,0,0,.5)}
+.badge i{width:20px;height:20px;border-radius:50%;background:${serious ? "#fff" : accent};box-shadow:0 0 0 6px rgba(255,255,255,.18)}
+.date{position:absolute;right:56px;top:58px;font-size:30px;font-weight:700;opacity:.85;text-shadow:0 2px 10px rgba(0,0,0,.5)}
+.credit{position:absolute;right:24px;top:690px;font-size:22px;font-weight:600;color:#fff;opacity:.8;text-shadow:0 1px 6px #000}
+.head{position:absolute;left:56px;right:56px;bottom:112px;height:${photo ? 490 : 860}px;display:flex;flex-direction:column;justify-content:flex-end}
+
+.lead{display:inline-block;background:${serious ? "rgba(255,255,255,.16)" : accent};color:#fff;font-size:40px;font-weight:800;padding:10px 22px;border-radius:12px;margin-bottom:26px}
+h1{font-size:${photo ? 94 : 114}px;line-height:1.17;font-weight:900;letter-spacing:-3px;text-shadow:0 4px 18px rgba(0,0,0,.55)}
+h1 em{font-style:normal;color:${hl}}
+.sub{margin-top:26px;font-size:42px;line-height:1.4;font-weight:600;opacity:.92}
+.swipe{position:absolute;right:56px;bottom:50px;font-size:32px;font-weight:800;color:${hl}}
+.inner{width:100%;height:100%;padding:70px 72px 60px;display:flex;flex-direction:column;border-top:18px solid ${serious ? "#2B2F36" : accent}}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:30px;font-size:30px;font-weight:700;color:#8A8F98;padding-bottom:26px;border-bottom:2px solid #ECEEF1}
+.mini{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pg{flex:none;color:${serious ? "#2B2F36" : accent};font-weight:900}
 .grow{flex:1;display:flex;flex-direction:column;justify-content:center;min-height:0}
 .center{align-items:center;text-align:center}
-h1{font-size:104px;line-height:1.22;font-weight:900;letter-spacing:-2px}
-.sub{margin-top:44px;font-size:50px;line-height:1.45;font-weight:500;opacity:.82}
-.hint{font-size:36px;font-weight:700;color:${pal.accent}}
-.num{font-size:120px;font-weight:900;color:${pal.accent};line-height:1}
-.kicker{display:inline-block;align-self:flex-start;background:${pal.soft};font-size:46px;font-weight:800;padding:14px 26px;border-radius:18px;margin-bottom:44px}
-.text{font-size:68px;line-height:1.42;font-weight:700;letter-spacing:-1px}
-.cta1{font-size:54px;font-weight:700;opacity:.8}
-.cta2{margin:36px 0;font-size:92px;font-weight:900;color:${pal.accent};letter-spacing:-1px}
-.cta3{font-size:44px;font-weight:500;opacity:.8}
-.foot{display:flex;justify-content:space-between;font-size:30px;font-weight:600;opacity:.55;margin-top:28px}
-</style></head><body><div class="wrap">${body}
-<div class="foot"><span>${esc(HANDLE ? "@" + HANDLE : "대구 소식")}</span><span>${i + 1} / ${total}</span></div>
-</div></body></html>`;
+.kicker{align-self:flex-start;background:#111;color:#fff;font-size:44px;font-weight:900;padding:12px 26px;border-radius:14px;margin-bottom:46px}
+.text{font-size:76px;line-height:1.38;font-weight:800;letter-spacing:-2px}
+.text b{font-weight:900;background:linear-gradient(transparent 58%,${serious ? "#D9DDE3" : YELLOW} 58%)}
+.cta1{font-size:52px;font-weight:700;color:#555}
+.cta2{margin:22px 0 30px;font-size:128px;font-weight:900;letter-spacing:-4px;background:linear-gradient(transparent 60%,${serious ? "#D9DDE3" : YELLOW} 60%)}
+.cta3{font-size:54px;font-weight:900;color:${serious ? "#2B2F36" : accent}}
+.cta4{margin-top:70px;font-size:36px;line-height:1.5;font-weight:600;color:#8A8F98}
+.foot{display:flex;justify-content:space-between;align-items:center;font-size:30px;font-weight:800;color:#111}
+.foot span:first-child{display:flex;align-items:center;gap:12px}
+.foot i{width:16px;height:16px;border-radius:50%;background:${serious ? "#2B2F36" : accent}}
+.foot span:last-child{color:#8A8F98;font-weight:600}
+</style></head><body>${body}</body></html>`;
 }
 
 async function render(cards, post, dir) {
   const { chromium } = await import("playwright-core");
-  const pal = cards.serious ? SERIOUS : PALETTES[parseInt(post.id.slice(0, 6), 16) % PALETTES.length];
+  const photo = cards.serious ? null : await officialPhoto(post);
+  const look = {
+    accent: ACCENTS[parseInt(post.id.slice(0, 6), 16) % ACCENTS.length],
+    photo, serious: cards.serious, title: cards.cover.replace(/\n/g, " "),
+  };
   const pages = [
-    ["cover", { cover: cards.cover, sub: cards.sub, date: String(post.date || "").replace(/-/g, ".") }],
+    ["cover", { ...cards, date: String(post.date || "").slice(5).replace("-", ".") }],
     ...cards.points.map((p) => ["point", p]),
     ["cta", {}],
   ];
+  for (const f of fs.readdirSync(dir)) if (/^c\d\d\.png$/.test(f)) fs.unlinkSync(path.join(dir, f));
   const browser = await chromium.launch({ channel: "chrome" });
   const files = [];
   try {
     const page = await browser.newPage({ viewport: { width: CW, height: CH }, deviceScaleFactor: 1 });
     for (let i = 0; i < pages.length; i++) {
-      await page.setContent(cardHtml(pages[i][0], i, pages.length, pal, pages[i][1]), { waitUntil: "load" });
+      await page.setContent(cardHtml(pages[i][0], i, pages.length, look, pages[i][1]), { waitUntil: "load" });
       await page.evaluate(async () => {
         await document.fonts.ready;
         // 글이 길어 칸을 넘치면 넘치지 않을 때까지 줄인다
         const box = document.querySelector(".fit");
-        for (let z = 1; z > 0.5 && box.scrollHeight > box.clientHeight + 1; z -= 0.04) box.style.zoom = String(z);
+        const room = box.parentElement.classList.contains("head") ? box.parentElement : box;
+        for (let z = 1; z > 0.5 && box.getBoundingClientRect().height > room.clientHeight + 1; z -= 0.04) box.style.zoom = String(z);
       });
       const f = path.join(dir, `c${String(i + 1).padStart(2, "0")}.png`);
       await page.screenshot({ path: f });
       files.push(f);
     }
   } finally { await browser.close(); }
+  log(`사진: ${photo ? photo.credit : "없음"}`);
   return files;
 }
 
