@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // scripts/daegu-write.mjs — 대구 소식 작성기 (집 서버, Claude Code 구독 인증)
 //
-//   node scripts/daegu-write.mjs [--model opus] [--dry] [--no-think]
+//   node scripts/daegu-write.mjs [--model opus] [--dry] [--no-think] [--no-research]
 //
-// 흐름:  Vercel daegu-candidates(후보) → claude -p(작성) → claude -p(팩트체크)
-//        → Vercel daegu-save(검증·저장)   … 차단되면 같은 수집분으로 최대 3회 재시도
+// 흐름:  Vercel daegu-candidates(후보) → claude -p(작성)
+//        → 작성 모델이 빈칸(gaps)이 있다고 하면 claude -p(인터넷 조사) → claude -p(조사 반영해 다시 쓰기)
+//        → claude -p(팩트체크) → Vercel daegu-save(검증·저장)   … 차단되면 같은 수집분으로 최대 3회 재시도
 //
 // 검증(중복·근거·종료행사)과 저장은 전부 서버가 한다. 이 스크립트는 모델 호출만 담당.
 // 인증: 로컬 `claude` CLI 로그인(구독). ANTHROPIC_API_KEY 불필요.
@@ -17,6 +18,9 @@ import { fileURLToPath } from "node:url";
 import {
   buildWritePrompt,
   buildReviewPrompt,
+  buildResearchPrompt,
+  buildRewritePrompt,
+  normalizeFindings,
   extractJson,
   normalizeDraft,
 } from "../lib/daegu-prompts.mjs";
@@ -37,6 +41,8 @@ const opt = (name, dflt) => {
 const model = String(opt("model", "opus"));
 const dry = flag("dry");
 const noThink = flag("no-think");
+const noResearch = flag("no-research");
+const RESEARCH_TIMEOUT_MS = 420000;
 const AI_MODEL_TAG = `claude-${model}(sub)`;
 
 // ---------- 시크릿 ----------
@@ -82,9 +88,11 @@ async function api(pathname, { method = "POST", body, timeoutMs = 130000 } = {})
 // ---------- claude -p ----------
 // Mitra 번역기(kr-migrant-portal/scripts/translate.mjs)에서 검증된 호출 형태 그대로.
 // --tools "" 로 도구를 끄고, 세션을 남기지 않는다. 표준입력으로 프롬프트를 넘긴다.
-function runClaude(prompt) {
+// web: 인터넷 조사 단계에서만 검색·열람 도구를 연다(파일·명령 도구는 열지 않는다).
+function runClaude(prompt, { web = false, timeoutMs = CLI_TIMEOUT_MS } = {}) {
   const cmd = process.platform === "win32" ? "claude.cmd" : "claude";
-  const args = ["-p", "--model", model, "--output-format", "text", "--tools", '""', "--no-session-persistence"];
+  const tools = web ? ["--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch"] : ["--tools", '""'];
+  const args = ["-p", "--model", model, "--output-format", "text", ...tools, "--no-session-persistence"];
   const env = { ...process.env };
   if (noThink) env.MAX_THINKING_TOKENS = "0";
   return new Promise((resolve, reject) => {
@@ -93,8 +101,8 @@ function runClaude(prompt) {
     let err = "";
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`claude 타임아웃(${CLI_TIMEOUT_MS / 1000}s)`));
-    }, CLI_TIMEOUT_MS);
+      reject(new Error(`claude 타임아웃(${timeoutMs / 1000}s)`));
+    }, timeoutMs);
     child.stdout.on("data", (d) => (out += d.toString("utf8")));
     child.stderr.on("data", (d) => (err += d.toString("utf8")));
     child.on("error", (e) => {
@@ -112,6 +120,39 @@ function runClaude(prompt) {
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
+// ---------- 인터넷 조사 ----------
+// 작성 모델이 "후보만으로는 독자가 궁금해할 것을 못 채웠다"(gaps)고 한 글만 조사한다.
+// 조사에서 확인한 사실로 글을 다시 쓰고, 확인한 페이지는 출처로 붙인다. 어느 단계든 실패하면 원래 초안을 그대로 쓴다.
+async function researchAndRewrite(draft, cand) {
+  if (noResearch || !draft.gaps.length) return { draft, findings: [] };
+  log(`조사할 것 ${draft.gaps.length}개: ${draft.gaps.join(" / ")}`);
+  let findings = [];
+  try {
+    const raw = await runClaude(buildResearchPrompt({ post: draft, candidates: cand.candidates, today: cand.today }), { web: true, timeoutMs: RESEARCH_TIMEOUT_MS });
+    const obj = extractJson(raw);
+    findings = normalizeFindings(obj);
+    log(`조사 결과 ${findings.length}건, 못 찾음 ${Array.isArray(obj?.unresolved) ? obj.unresolved.length : "?"}건`);
+  } catch (e) {
+    log(`조사 실패(초안 그대로): ${e.message}`);
+    return { draft, findings: [] };
+  }
+  if (!findings.length) return { draft, findings: [] };
+  try {
+    const re = normalizeDraft(extractJson(await runClaude(buildRewritePrompt({ post: draft, findings, candidates: cand.candidates, today: cand.today }))));
+    if (re.error || re.skip) throw new Error(re.error || "다시 쓰기 거부");
+    // 근거 링크·주제는 처음 초안 것을 그대로 둔다(서버가 이 링크로 근거를 검증한다)
+    const seen = new Set();
+    const extra_sources = findings
+      .filter((f) => !seen.has(f.url) && seen.add(f.url) && !draft.used_links.includes(f.url))
+      .map((f) => ({ title: `${f.publisher || "웹"} — ${f.question || f.answer}`.slice(0, 80), link: f.url }));
+    log(`조사 반영해 다시 씀: "${re.title}" 섹션 ${re.sections.length}, 추가 출처 ${extra_sources.length}`);
+    return { draft: { ...re, used_links: draft.used_links, gaps: [], extra_sources }, findings };
+  } catch (e) {
+    log(`다시 쓰기 실패(초안 그대로): ${e.message}`);
+    return { draft, findings: [] };
+  }
+}
+
 // ---------- 인스타그램 ----------
 // 새 글이 발행되면 카드 묶음으로 올린다(scripts/daegu-ig.mjs). 계정이 연결돼 있을 때만 돌고,
 // 여기서 실패해도 사이트 발행 결과는 바꾸지 않는다.
@@ -122,7 +163,8 @@ function postInstagram(id) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [script, "--id", id, "--model", model], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
-    const timer = setTimeout(() => { child.kill(); resolve("시간 초과"); }, 600000);
+    // 표지 사진을 새로 만들어야 하면 그래픽카드 쓸 수 있는 시간(매시 25분~)까지 기다리므로 넉넉히 둔다
+    const timer = setTimeout(() => { child.kill(); resolve("시간 초과"); }, 50 * 60000);
     child.stdout.on("data", (d) => (out += d.toString("utf8")));
     child.stderr.on("data", (d) => (out += d.toString("utf8")));
     child.on("error", (e) => { clearTimeout(timer); resolve(`실행 실패: ${e.message}`); });
@@ -171,7 +213,7 @@ async function main() {
       log(`작성 실패: ${e.message}`);
       continue;
     }
-    const draft = normalizeDraft(extractJson(raw));
+    let draft = normalizeDraft(extractJson(raw));
     if (draft.error) {
       attempts.push(`AI 작성 실패: ${draft.error}`);
       log(`작성 파싱 실패: ${draft.error} — 앞부분: ${raw.slice(0, 200).replace(/\s+/g, " ")}`);
@@ -183,6 +225,10 @@ async function main() {
     }
     log(`초안: "${draft.title}" 근거 ${draft.used_links.length}건 섹션 ${draft.sections.length}`);
 
+    // 2-1) 인터넷 조사 — 작성 모델이 필요하다고 한 경우에만
+    const researched = await researchAndRewrite(draft, cand);
+    draft = researched.draft;
+
     // 3) 팩트체크 — 판정 자체는 서버(judgeReview)가 한다. 여기선 모델 원본만 확보.
     let reviewRaw = null;
     try {
@@ -190,6 +236,7 @@ async function main() {
         post: draft,
         candidates: cand.candidates,
         today: cand.today,
+        findings: researched.findings,
       });
       reviewRaw = extractJson(await runClaude(reviewPrompt));
       log(`검수 원본: ${JSON.stringify(reviewRaw).slice(0, 200)}`);
@@ -200,7 +247,7 @@ async function main() {
 
     if (dry) {
       console.log("\n===== DRY RUN (저장 안 함) =====");
-      console.log(JSON.stringify({ draft, reviewRaw }, null, 2));
+      console.log(JSON.stringify({ draft, findings: researched.findings, reviewRaw }, null, 2));
       return { ok: true, dry: true, title: draft.title, attempts };
     }
 

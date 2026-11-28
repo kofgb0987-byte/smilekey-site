@@ -6,13 +6,18 @@
 //   node scripts/daegu-ig.mjs --dry           # 카드·글귀만 만들고 올리지 않음
 //   node scripts/daegu-ig.mjs --force         # 이미 올린 글도 다시
 //   node scripts/daegu-ig.mjs --ready         # 계정 연결 여부만 확인(종료 코드 0=연결됨)
+//   node scripts/daegu-ig.mjs --now           # 표지 사진을 만들 때 시간 창(매시 25~52분)을 기다리지 않음(손으로 시험할 때)
+//   node scripts/daegu-ig.mjs --no-gen        # 표지 사진을 새로 만들지 않음
 //
 // 흐름: 로컬 저장소에서 글 읽기 → claude -p 로 카드 글귀 압축(글에 있는 사실만)
 //       → 크롬으로 1080x1350 카드 그리기 → 페이지에 미공개 사진으로 올려 주소 확보 → 인스타 묶음 게시
 // 계정: infra/daegu-social.env 의 DAEGU_PAGE_ID / DAEGU_PAGE_TOKEN / DAEGU_IG_USER_ID
 //       (없으면 카드만 만들고 끝낸다)
 // 결과: infra/daegu-ig/<날짜>-<id 앞 8자>/ c01..cNN.png, cards.json, caption.txt, posted.json
-// 사진은 공공기관이 낸 것(대구시·한국관광공사)만 표지에 쓴다. 언론사 사진은 쓰지 않고 글자 표지로 간다.
+// 표지 사진: 공공기관이 낸 사진(대구시·한국관광공사)을 먼저 쓴다. 언론사 사진은 쓰지 않는다.
+//   공공기관 사진이 없거나 글 내용과 상관없는 사진(건물 외관·현판 따위)이면 집 PC 그래픽카드로 새로 만든다
+//   (local-art/scripts/gen_art.py, 후보 4장 중 클로드가 고름, 표지에 "AI 생성 이미지" 표시).
+//   사건·사고 글은 사진 없이 글자 표지로 간다(없던 장면을 지어낸 사진이 되므로).
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -34,7 +39,12 @@ const CW = 1080, CH = 1350;
 const argv = process.argv.slice(2);
 const flag = (n) => argv.includes(`--${n}`);
 const opt = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : d; };
-const DRY = flag("dry"), FORCE = flag("force");
+const DRY = flag("dry"), FORCE = flag("force"), NOW = flag("now"), NO_GEN = flag("no-gen");
+const ART_ROOT = path.resolve(ROOT, "..", "local-art");
+const ART_PY = path.join(ART_ROOT, ".venv", "Scripts", "python.exe");
+const ART_GEN = path.join(ART_ROOT, "scripts", "gen_art.py");
+const STT_BOX = "callops-stt"; // 받아요 통화 받아쓰기 서버. 그래픽카드 메모리를 늘 잡고 있어 그림 만드는 동안만 내린다(미트라 prep_art.py 와 같은 방식)
+const STT_FLAG = path.resolve(ROOT, "..", "ai-receptionist", "agent", "logs", "stt_pause.flag");
 const MODEL = String(opt("model", "opus"));
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), "[ig]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -76,11 +86,13 @@ async function loadPost(id) {
 }
 
 // ---------- 카드 글귀 ----------
-function runClaude(prompt) {
+// see: 그림 파일을 보게 할 때만 읽기 도구를 열고, 그 폴더에서 돌린다
+function runClaude(prompt, { see = "" } = {}) {
   const cmd = process.platform === "win32" ? "claude.cmd" : "claude";
-  const args = ["-p", "--model", MODEL, "--output-format", "text", "--tools", '""', "--no-session-persistence"];
+  const tools = see ? ["--tools", "Read", "--allowedTools", "Read"] : ["--tools", '""'];
+  const args = ["-p", "--model", MODEL, "--output-format", "text", ...tools, "--no-session-persistence"];
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd: ROOT, shell: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(cmd, args, { cwd: see || ROOT, shell: true, stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
     const timer = setTimeout(() => { child.kill(); reject(new Error("claude 타임아웃")); }, 240000);
     child.stdout.on("data", (d) => (out += d.toString("utf8")));
@@ -103,9 +115,11 @@ function buildPrompt(post) {
 - cover: 표지 제목. 2~3줄, 줄바꿈은 \\n 으로, 한 줄은 띄어쓰기 포함 9자 이내. 핵심 사실 하나를 신문 제목처럼.
 - highlight: cover 안에 그대로 들어 있는 낱말이나 구절 하나(색으로 강조할 부분, 행사 이름·숫자·핵심 낱말).
 - sub: 표지 아래 한 줄. 28자 이내(언제·어디서 같은 핵심).
-- points: 3~4개. 각 {"kicker": 10자 이내 꼬리표(예: "언제", "어디서", "얼마", "달라지는 점"), "text": 본문}.
+- points: 3~6개. 각 {"kicker": 10자 이내 꼬리표(예: "언제", "어디서", "얼마", "달라지는 점"), "text": 본문}.
   - 한 장에는 읽는 사람이 얻어 가는 정보 하나만 담는다(언제·어디서·무슨 일·얼마·어떻게 하면 되는지·무엇이 달라지는지). 서로 다른 이야기 두 개를 한 장에 넣지 않는다.
   - "아직 알려지지 않았다", "확인되지 않았다"처럼 모른다는 말만으로 한 장을 만들지 않는다. 보도마다 엇갈리는 숫자는 한 장의 주제로 삼지 않는다. 쓸 만한 정보가 3개뿐이면 3장만 만든다.
+  - 글에 낯선 말(행정 용어, 영어 이름, 기술 용어)이 나오면 그 말을 쉬운 말로 풀어 주는 장을 한두 장 넣는다(kicker 예: "'올인원'이 뭐예요", "쉽게 말하면"). 풀이도 글에 적힌 내용 안에서만 한다.
+  - 대구 사람이 바로 쓸 수 있는 정보(어디·언제·얼마·어떻게)가 글에 있으면 빠뜨리지 않는다. "공식 안내를 확인하세요"만 있는 장은 만들지 않는다.
   - text 는 2~4줄. 줄바꿈은 \\n 으로 직접 넣는다. 한 줄은 띄어쓰기 포함 12자 이내, 뜻이 이어지는 말 덩어리 단위로 끊는다(낱말 중간, 꾸미는 말과 꾸밈 받는 말 사이, 숫자와 단위 사이에서 끊지 않는다). 문장이 둘이면 문장이 끝나는 곳에서 줄을 바꾼다. 전체 50자 이내.
   - 강조: text 에서 그 장의 핵심 정보(날짜·시간·장소·숫자·금액·이름) 한 곳만 [[ ]] 로 감싼다. "아직", "꼭", "바로" 같은 부사나 서술어는 강조하지 않는다. 강조할 핵심 정보가 없으면 감싸지 않는다. [[ ]] 안에서는 줄을 바꾸지 않는다.
 - caption: 인스타 본문. 2~4줄, 줄마다 한 문장. 첫 줄은 표지와 같은 핵심. 해시태그·주소(URL) 넣지 않는다.
@@ -126,7 +140,7 @@ const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
 function normalizeCards(obj, post) {
   const points = (Array.isArray(obj?.points) ? obj.points : [])
     .map((p) => ({ kicker: clip(oneLine(p?.kicker), 14), text: clip(String(p?.text || "").replace(/\\n/g, "\n").split("\n").map(oneLine).filter(Boolean).slice(0, 5).join("\n"), 90) }))
-    .filter((p) => p.text).slice(0, 4);
+    .filter((p) => p.text).slice(0, 6);
   if (!obj?.cover || points.length < 2) return null;
   const tags = (Array.isArray(obj.hashtags) ? obj.hashtags : [])
     .map((t) => String(t).replace(/[#\s]/g, "")).filter((t) => /^[\p{L}\p{N}_]+$/u.test(t));
@@ -155,12 +169,13 @@ function fallbackCards(post) {
   }, post);
 }
 
-function buildCaption(cards, post) {
+function buildCaption(cards, post, photo) {
   return [
     cards.caption,
     "",
     `자세한 내용과 출처는 ${SITE} 에서 볼 수 있습니다. (프로필 링크)`,
     "여러 보도와 공식 발표를 바탕으로 AI가 정리한 글입니다.",
+    ...(photo?.kind === "ai" ? ["표지 사진은 이해를 돕기 위해 AI로 만든 이미지입니다."] : []),
     "",
     cards.hashtags.map((t) => `#${t}`).join(" "),
   ].join("\n").slice(0, 2100);
@@ -189,9 +204,156 @@ async function officialPhoto(post) {
       if (!r.ok || !type.startsWith("image/")) continue;
       const buf = Buffer.from(await r.arrayBuffer());
       if (buf.length < 20000) continue;
-      return { data: `data:${type};base64,${buf.toString("base64")}`, credit: hit[1] };
+      return { buf, type, credit: `사진 ${hit[1]}` };
     } catch {}
   }
+  return null;
+}
+
+// ---------- 표지 사진 고르기·만들기 ----------
+function run(cmd, args, { cwd, timeoutMs = 120000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const timer = setTimeout(() => { child.kill(); resolve({ code: -1, out: out + "\n시간 초과" }); }, timeoutMs);
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.stderr.on("data", (d) => (out += d.toString("utf8")));
+    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out: String(e.message) }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code, out }); });
+  });
+}
+const docker = (...a) => run("wsl", ["-d", "Ubuntu-24.04", "--", "docker", ...a], { timeoutMs: 90000 });
+const askJson = async (prompt, o) => { const m = (await runClaude(prompt, o)).match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : null; };
+
+// 공공기관 사진이 글 내용을 보여 주는지 클로드가 직접 보고 가린다. 판단을 못 하면 쓰는 쪽으로 둔다.
+async function photoFits(dir, name, post) {
+  try {
+    const r = await askJson(`Read the image file ${name} in the current folder. 대구 지역 소식 인스타그램 카드의 표지 사진 후보다.
+글 제목: ${post.title}
+소개: ${post.hook || ""}
+
+이 사진이 글 내용(현장·행사·사물·관련 인물)을 보여 주면 ok 는 true.
+다음이면 false: 글 내용과 상관없이 기관 건물 외관·현판·로고만 찍힌 사진, 글자가 대부분인 문서·표·화면 갈무리(행사 포스터는 true), 너무 흐리거나 작은 사진.
+JSON만 출력: {"ok":true,"why":"한 줄 이유"}`, { see: dir });
+    log(`공공기관 사진 판단: ${r?.ok === false ? "부적절" : "적절"} (${r?.why || ""})`);
+    return r?.ok !== false;
+  } catch (e) { log(`사진 판단 실패(쓰는 쪽으로): ${e.message}`); return true; }
+}
+
+async function sttPause() {
+  try {
+    if ((await docker("inspect", "-f", "{{.State.Running}}", STT_BOX)).out.trim() !== "true") return false; // 원래 꺼져 있으면 건드리지 않는다
+    try { fs.writeFileSync(STT_FLAG, `${new Date().toISOString()} daegu-ig`); } catch {}
+    await docker("stop", STT_BOX);
+    log(`${STT_BOX} 잠시 내림(그림 생성용 그래픽카드 메모리 확보)`);
+    await sleep(5000);
+  } catch (e) { log(`${STT_BOX} 내리기 실패 ${e.message}`); }
+  return true; // 내려갔을 수도 있으니 끝나고 다시 올린다
+}
+async function sttResume() {
+  for (let i = 0; i < 3; i++) {
+    if ((await docker("start", STT_BOX)).code === 0) {
+      for (let k = 0; k < 30; k++) { // 모델을 다 읽을 때까지 표시 파일을 남겨 둔다(통화 감시가 그 사이를 '응답 없음'으로 알리지 않게)
+        try { if ((await fetch("http://127.0.0.1:8095/health", { signal: AbortSignal.timeout(2000) })).ok) break; } catch {}
+        await sleep(2000);
+      }
+      try { fs.unlinkSync(STT_FLAG); } catch {}
+      log(`${STT_BOX} 다시 올림`);
+      return;
+    }
+    await sleep(10000);
+  }
+  try { fs.unlinkSync(STT_FLAG); } catch {}
+  log(`⚠ ${STT_BOX} 다시 올리기 실패 — 직접: wsl -d Ubuntu-24.04 -- docker start ${STT_BOX}`);
+}
+
+const GEN_NEGATIVE = "text, letters, signboard text, banner, watermark, logo, brand, cartoon, illustration, anime, painting, 3d render, close-up face, portrait, deformed hands, extra fingers, bad anatomy, blurry, child, nudity";
+
+// 적절한 사진이 없을 때 표지 사진을 새로 만든다. 후보 4장을 만들고 클로드가 보고 고른다. 못 만들면 null.
+async function generatePhoto(cards, post, dir) {
+  if (!fs.existsSync(ART_PY) || !fs.existsSync(ART_GEN)) { log("그림 생성기 없음"); return null; }
+  const want = await askJson(`아래 대구 소식 글의 인스타그램 표지에 쓸 사진을 그림 생성기로 만들려고 한다. 생성기에 넣을 영어 지시문을 써라.
+- 글의 핵심을 보여 주는 장면 하나를 실제 사진처럼. 장소·사물 위주로, 한국 도시(대구)의 분위기.
+- 사람은 꼭 필요할 때만, 멀리서 작게 또는 뒷모습으로. 실존 인물, 기관 로고, 간판·현수막의 글자는 요구하지 않는다.
+- 글에 없는 사건이나 장면을 꾸며 내지 않는다. 주제를 떠올리게 하는 평범한 풍경·사물로.
+- 생성기는 글자와 복잡한 기계를 잘 못 그린다. 화면·안내판·간판·기계 장치가 주인공인 장면은 피하고, 넓게 잡은 단순한 풍경(거리, 주차된 차들, 공원, 시장 골목, 건물 안 공간, 음식, 자연)으로 주제를 보여 준다.
+- 영어 40단어 이내, 쉼표로 이어진 구절. 맨 앞에 가장 중요한 대상을 둔다.
+JSON만 출력: {"prompt":"..."}
+
+제목: ${post.title}
+소개: ${post.hook || ""}
+표지 글귀: ${cards.cover.replace(/\n/g, " ")} / ${cards.sub}`);
+  const prompt = String(want?.prompt || "").trim();
+  if (!prompt) { log("그림 지시문을 못 받음"); return null; }
+  log(`그림 지시문: ${prompt}`);
+
+  // 뉴스 자막 추출(매시 정각 시작)과 겹치지 않게 매시 25~52분에만 만든다. 그 밖이면 기다린다.
+  if (!NOW) {
+    const m = new Date().getMinutes();
+    const wait = m < 25 ? 25 - m : m > 52 ? 85 - m : 0;
+    if (wait) { log(`그림 생성 시간까지 ${wait}분 기다림`); await sleep(wait * 60000 + 5000); }
+  }
+  const seed = parseInt(post.id.slice(0, 6), 16) % 100000;
+  const jobs = [1, 2, 3, 4].map((n) => ({ name: `gen_${n}`, prompt, seed: seed + n, negative: GEN_NEGATIVE }));
+  for (const j of jobs) fs.rmSync(path.join(dir, `${j.name}.png`), { force: true });
+  const jobsFile = path.join(dir, "gen_jobs.json");
+  fs.writeFileSync(jobsFile, JSON.stringify(jobs, null, 1));
+  const paused = await sttPause();
+  let r;
+  try {
+    for (let i = 0; i < 8; i++) { // 종료 코드 4 = 그래픽카드 사용 중. 순간 사용률에 걸린 경우가 많아 30초 간격으로 다시 본다
+      r = await run(ART_PY, [ART_GEN, "--style", "photo", "--jobs", jobsFile, "--out", dir, ...(NOW ? ["--ignore-window"] : [])], { cwd: ART_ROOT, timeoutMs: 600000 });
+      log(`그림 생성 종료 코드 ${r.code} ${r.out.split(/\r?\n/).filter((x) => /^(시간 창|GPU|과열|gen_)/.test(x)).join(" | ").slice(0, 200)}`);
+      if (r.code !== 4) break;
+      await sleep(30000);
+    }
+  } finally { if (paused) await sttResume(); }
+  const made = jobs.filter((j) => fs.existsSync(path.join(dir, `${j.name}.png`)));
+  if (!made.length) return null;
+
+  let pick = 1;
+  try {
+    const c = await askJson(`Read the image files ${made.map((j) => j.name + ".png").join(", ")} in the current folder. They are AI generated candidates for the cover photo of a local news card.
+Topic: ${post.title}
+Intended scene: ${prompt}
+Pick the best one by its number (${made.map((j) => j.name.slice(4)).join(", ")}). The picture is cropped to a wide strip around its vertical centre, so judge mainly the middle of the image.
+Reject an image if it has prominent readable or garbled lettering, a logo, deformed people or hands, melted or physically impossible objects (for example a machine standing in the middle of a traffic lane), or a scene that does not fit the topic. Small blurred signs far in the background are acceptable.
+Use 0 if no candidate is usable. Output ONLY JSON like {"pick":1,"why":"..."}`, { see: dir });
+    pick = Number(c?.pick);
+    log(`그림 고르기: ${pick} (${c?.why || ""})`);
+  } catch (e) { log(`그림 고르기 실패 → 첫 후보: ${e.message}`); pick = Number(made[0].name.slice(4)); }
+  const chosen = made.find((j) => j.name === `gen_${pick}`);
+  if (!chosen) return null;
+  fs.copyFileSync(path.join(dir, `${chosen.name}.png`), path.join(dir, "cover_ai.png"));
+  return { file: "cover_ai.png", credit: "AI 생성 이미지", kind: "ai" };
+}
+
+// 표지 사진을 정한다: 공공기관 사진(적절할 때) → 새로 만든 사진 → (못 만들면) 공공기관 사진 그대로 → 없음(글자 표지)
+async function coverPhoto(cards, post, dir) {
+  if (cards.serious) return null;
+  const cache = path.join(dir, "cover.json");
+  const load = (c) => {
+    const f = path.join(dir, c.file);
+    const type = /\.png$/i.test(f) ? "image/png" : "image/jpeg";
+    return { ...c, data: `data:${type};base64,${fs.readFileSync(f).toString("base64")}` };
+  };
+  if (!FORCE && fs.existsSync(cache)) {
+    try { const c = JSON.parse(fs.readFileSync(cache, "utf8")); if (fs.existsSync(path.join(dir, c.file))) return load(c); } catch {}
+  }
+  const keep = (c) => { fs.writeFileSync(cache, JSON.stringify(c, null, 1)); return load(c); };
+  const off = await officialPhoto(post);
+  let offCover = null;
+  if (off) {
+    const name = `photo_official.${off.type.includes("png") ? "png" : "jpg"}`;
+    fs.writeFileSync(path.join(dir, name), off.buf);
+    offCover = { file: name, credit: off.credit, kind: "official" };
+    if (await photoFits(dir, name, post)) return keep(offCover);
+  }
+  if (!NO_GEN) {
+    try { const gen = await generatePhoto(cards, post, dir); if (gen) return keep(gen); }
+    catch (e) { log(`그림 생성 실패: ${e.message}`); }
+  }
+  if (offCover) { log("새 사진을 못 만들어 공공기관 사진을 그대로 씀"); return load(offCover); }
   return null;
 }
 
@@ -206,7 +368,7 @@ function cardHtml(kind, i, total, look, d) {
   let body;
   if (kind === "cover") {
     body = `<div class="cover ${photo ? "has-photo" : "no-photo"}">
-      ${photo ? `<div class="blur" style="background-image:url('${photo.data}')"></div><div class="shot"><img src="${photo.data}"></div><div class="credit">사진 ${esc(photo.credit)}</div>` : `<div class="glow"></div>`}
+      ${photo ? `<div class="blur" style="background-image:url('${photo.data}')"></div><div class="shot"><img src="${photo.data}"></div><div class="credit">${esc(photo.credit)}</div>` : `<div class="glow"></div>`}
       <div class="shade"></div>
       ${badge}<div class="date">${esc(d.date)}</div>
       <div class="head"><div class="fit">
@@ -271,9 +433,8 @@ h1 em{font-style:normal;color:${hl}}
 </style></head><body>${body}</body></html>`;
 }
 
-async function render(cards, post, dir) {
+async function render(cards, post, dir, photo) {
   const { chromium } = await import("playwright-core");
-  const photo = cards.serious ? null : await officialPhoto(post);
   const look = {
     accent: ACCENTS[parseInt(post.id.slice(0, 6), 16) % ACCENTS.length],
     photo, serious: cards.serious, title: cards.cover.replace(/\n/g, " "),
@@ -302,7 +463,7 @@ async function render(cards, post, dir) {
       files.push(f);
     }
   } finally { await browser.close(); }
-  log(`사진: ${photo ? photo.credit : "없음"}`);
+  log(`표지 사진: ${photo ? photo.credit : "없음(글자 표지)"}`);
   return files;
 }
 
@@ -385,10 +546,11 @@ async function main() {
     if (!cards) throw new Error("카드로 만들 내용이 부족함");
     fs.writeFileSync(cache, JSON.stringify(cards, null, 1));
   }
-  const caption = buildCaption(cards, post);
+  const photo = await coverPhoto(cards, post, dir);
+  const caption = buildCaption(cards, post, photo);
   fs.writeFileSync(path.join(dir, "caption.txt"), caption);
 
-  const files = await render(cards, post, dir);
+  const files = await render(cards, post, dir, photo);
   log(`카드 ${files.length}장 → ${dir}`);
 
   if (DRY) return { ok: true, dry: true, dir };
