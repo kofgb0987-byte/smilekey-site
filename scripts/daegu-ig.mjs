@@ -5,6 +5,7 @@
 //   node scripts/daegu-ig.mjs --id <글 id>
 //   node scripts/daegu-ig.mjs --dry           # 카드·글귀만 만들고 올리지 않음
 //   node scripts/daegu-ig.mjs --force         # 이미 올린 글도 다시
+//   node scripts/daegu-ig.mjs --replace       # 이미 올린 글을 지금 카드(cards.json 손질본 포함)로 다시 올리고, 새 글이 올라간 뒤 옛 게시물을 지움
 //   node scripts/daegu-ig.mjs --ready         # 계정 연결 여부만 확인(종료 코드 0=연결됨)
 //   node scripts/daegu-ig.mjs --now           # 표지 사진을 만들 때 시간 창(매시 25~52분)을 기다리지 않음(손으로 시험할 때)
 //   node scripts/daegu-ig.mjs --no-gen        # 표지 사진을 새로 만들지 않음
@@ -39,7 +40,7 @@ const CW = 1080, CH = 1350;
 const argv = process.argv.slice(2);
 const flag = (n) => argv.includes(`--${n}`);
 const opt = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : d; };
-const DRY = flag("dry"), FORCE = flag("force"), NOW = flag("now"), NO_GEN = flag("no-gen");
+const DRY = flag("dry"), FORCE = flag("force"), NOW = flag("now"), NO_GEN = flag("no-gen"), REPLACE = flag("replace");
 const ART_ROOT = path.resolve(ROOT, "..", "local-art");
 const ART_PY = path.join(ART_ROOT, ".venv", "Scripts", "python.exe");
 const ART_GEN = path.join(ART_ROOT, "scripts", "gen_art.py");
@@ -474,7 +475,7 @@ async function gapi(method, p, params = {}, form = null, retry = true) {
     let body;
     if (form) { body = new FormData(); for (const [k, v] of form) body.append(k, v); body.append("access_token", TOKEN); }
     else body = new URLSearchParams({ ...params, access_token: TOKEN });
-    const r = method === "GET" ? await fetch(`${u}?${body}`) : await fetch(u, { method, body });
+    const r = method === "GET" || method === "DELETE" ? await fetch(`${u}?${body}`, { method }) : await fetch(u, { method, body });
     const d = await r.json();
     if (!d.error) return d;
     // 호출 한도 오류는 잠깐 뒤 풀린다
@@ -513,13 +514,13 @@ async function publish(files, caption) {
   try {
     const pub = await gapi("POST", `${IG}/media_publish`, { creation_id: car.id }, null, false);
     const m = await gapi("GET", pub.id, { fields: "permalink" }).catch(() => ({}));
-    return m.permalink || pub.id;
+    return { id: pub.id, link: m.permalink || pub.id };
   } catch (e) {
     await sleep(15000);
     const recent = await gapi("GET", `${IG}/media`, { fields: "timestamp,media_type,permalink", limit: "3" });
     const hit = (recent.data || []).find((x) => x.media_type === "CAROUSEL_ALBUM" && Date.parse(x.timestamp) >= t0);
     if (!hit) throw e;
-    return hit.permalink || hit.id;
+    return { id: hit.id, link: hit.permalink || hit.id };
   }
 }
 
@@ -528,7 +529,10 @@ async function main() {
   const post = await loadPost(opt("id", ""));
   const dir = path.join(OUT_ROOT, `${post.date || "nodate"}-${post.id.slice(0, 8)}`);
   const postedFile = path.join(dir, "posted.json");
-  if (!FORCE && fs.existsSync(postedFile)) { log(`이미 올린 글: ${post.title}`); return { ok: true, skipped: "이미 올림" }; }
+  // 고쳐서 다시 올릴 때 지울 옛 게시물(삭제 권한 instagram_manage_contents, 2026-11-28 받음)
+  let old = null;
+  if (REPLACE && fs.existsSync(postedFile)) { try { old = JSON.parse(fs.readFileSync(postedFile, "utf8")); } catch {} }
+  if (!FORCE && !REPLACE && fs.existsSync(postedFile)) { log(`이미 올린 글: ${post.title}`); return { ok: true, skipped: "이미 올림" }; }
   fs.mkdirSync(dir, { recursive: true });
   log(`글: ${post.title} (${post.id.slice(0, 8)})`);
 
@@ -556,9 +560,21 @@ async function main() {
   if (DRY) return { ok: true, dry: true, dir };
   if (!CONNECTED) { log(`계정 미연결(${SOCIAL_ENV} 없음) — 카드만 만듦`); return { ok: true, skipped: "계정 미연결", dir }; }
 
-  const link = await publish(files, caption);
-  fs.writeFileSync(postedFile, JSON.stringify({ at: new Date().toISOString(), id: post.id, title: post.title, ig: link }, null, 1));
+  const { id: media, link } = await publish(files, caption);
+  fs.writeFileSync(postedFile, JSON.stringify({ at: new Date().toISOString(), id: post.id, title: post.title, ig: link, media }, null, 1));
   log(`게시 완료: ${link}`);
+  // 새 글이 올라간 것을 확인한 뒤에만 옛 글을 지운다. 대상은 이 글의 옛 게시물 하나뿐이다.
+  if (old?.ig && old.ig !== link) {
+    try {
+      let oldId = old.media;
+      if (!oldId) {
+        const list = await gapi("GET", `${IG}/media`, { fields: "permalink", limit: "50" });
+        oldId = (list.data || []).find((x) => x.permalink === old.ig)?.id;
+      }
+      if (oldId && oldId !== media) { await gapi("DELETE", oldId, {}, null, false); log(`옛 게시물 삭제: ${old.ig}`); }
+      else log(`옛 게시물을 찾지 못해 그대로 둠: ${old.ig}`);
+    } catch (e) { log(`옛 게시물 삭제 실패(직접 지워야 함): ${old.ig} — ${e.message}`); }
+  }
   return { ok: true, ig: link, dir };
 }
 
