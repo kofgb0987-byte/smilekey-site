@@ -1,3 +1,10 @@
 User-agent: *
 Allow: /
+
+# Meta AI 학습 수집 봇: 하루 약 450회 읽어 가는데 방문은 0 → Vercel 사용량만 올려서 막음(2026-12-02).
+# 링크 미리보기(facebookexternalhit)는 그대로 둔다.
+User-agent: meta-externalagent
+User-agent: FacebookBot
+Disallow: /
+
 Sitemap: https://smilekey.me/sitemap.xml
