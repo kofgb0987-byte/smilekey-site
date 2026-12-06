@@ -85,11 +85,35 @@ async function api(pathname, { method = "POST", body, timeoutMs = 130000 } = {})
   }
 }
 
+// 읽기만 하는 호출용 재시도. 집 저장소 터널이 잠깐 끊기면 서버가 500을 주는데(2026-12-01 10시 회차가
+// 이걸로 통째로 빠짐), 30초 뒤에는 대개 풀려 있다. 저장(daegu-save)에는 쓰지 않는다 — 두 번 발행될 수 있다.
+async function apiRetry(pathname, opts = {}, { tries = 4, waitMs = 30000 } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return await api(pathname, opts);
+    } catch (e) {
+      if (i >= tries) throw e;
+      log(`${pathname} 실패(${i}/${tries}) ${waitMs / 1000}초 뒤 재시도: ${String(e.message).slice(0, 160)}`);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+}
+
 // ---------- claude -p ----------
 // Mitra 번역기(kr-migrant-portal/scripts/translate.mjs)에서 검증된 호출 형태 그대로.
 // --tools "" 로 도구를 끄고, 세션을 남기지 않는다. 표준입력으로 프롬프트를 넘긴다.
 // web: 인터넷 조사 단계에서만 검색·열람 도구를 연다(파일·명령 도구는 열지 않는다).
-function runClaude(prompt, { web = false, timeoutMs = CLI_TIMEOUT_MS } = {}) {
+// 클로드 실행 파일이 자동 업데이트로 잠깐 사라지는 순간(2026-12-02·12-04 새벽 "claude.exe 를 찾을 수 없음") 같은
+// 일시 오류는 45초 뒤 한 번 더 한다. 시간 초과는 다시 하지 않는다.
+async function runClaude(...a) {
+  try { return await runClaudeOnce(...a); } catch (e) {
+    if (/타임아웃|시간 초과/.test(String(e && e.message))) throw e;
+    log(`클로드 실패, 45초 뒤 재시도: ${String(e.message).slice(0, 160)}`);
+    await new Promise((r) => setTimeout(r, 45000));
+    return runClaudeOnce(...a);
+  }
+}
+function runClaudeOnce(prompt, { web = false, timeoutMs = CLI_TIMEOUT_MS } = {}) {
   const cmd = process.platform === "win32" ? "claude.cmd" : "claude";
   const tools = web ? ["--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch"] : ["--tools", '""'];
   const args = ["-p", "--model", model, "--output-format", "text", ...tools, "--no-session-persistence"];
@@ -178,6 +202,15 @@ function postInstagram(id) {
   });
 }
 
+// 모델 쪽 일시 장애면 바로 다시 해도 같은 답이 온다(2026-12-05 10시: 33초 만에 3번 다 "JSON 없음"으로 회차를 건너뜀).
+// 다음 시도 전에 2분, 5분을 쉰다.
+async function pauseBeforeRetry(attempt) {
+  if (attempt >= MAX_ATTEMPTS) return;
+  const ms = attempt === 1 ? 120000 : 300000;
+  log(`${ms / 1000}초 쉬고 다시 시도`);
+  await new Promise((r) => setTimeout(r, ms));
+}
+
 // ---------- 본체 ----------
 async function main() {
   const t0 = Date.now();
@@ -187,7 +220,7 @@ async function main() {
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     // 1) 후보 — 매 회차 새로 수집(4초). 직전 시도에서 소진된 링크는 서버가 빼서 준다.
-    const cand = await api("/api/cron/daegu-candidates");
+    const cand = await apiRetry("/api/cron/daegu-candidates");
     if (cand.empty) {
       log(`종료: ${cand.reason}`);
       return { ok: true, skipped: cand.reason, attempts };
@@ -211,12 +244,14 @@ async function main() {
     } catch (e) {
       attempts.push(`AI 작성 실패: ${e.message}`);
       log(`작성 실패: ${e.message}`);
+      await pauseBeforeRetry(attempt);
       continue;
     }
     let draft = normalizeDraft(extractJson(raw));
     if (draft.error) {
       attempts.push(`AI 작성 실패: ${draft.error}`);
       log(`작성 파싱 실패: ${draft.error} — 앞부분: ${raw.slice(0, 200).replace(/\s+/g, " ")}`);
+      await pauseBeforeRetry(attempt);
       continue;
     }
     if (draft.skip) {

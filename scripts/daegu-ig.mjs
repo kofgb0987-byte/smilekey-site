@@ -88,7 +88,17 @@ async function loadPost(id) {
 
 // ---------- 카드 글귀 ----------
 // see: 그림 파일을 보게 할 때만 읽기 도구를 열고, 그 폴더에서 돌린다
-function runClaude(prompt, { see = "" } = {}) {
+// 클로드 실행 파일이 자동 업데이트로 잠깐 사라지는 순간(2026-12-02·12-04 새벽 "claude.exe 를 찾을 수 없음") 같은
+// 일시 오류는 45초 뒤 한 번 더 한다. 시간 초과는 다시 하지 않는다.
+async function runClaude(...a) {
+  try { return await runClaudeOnce(...a); } catch (e) {
+    if (/타임아웃|시간 초과/.test(String(e && e.message))) throw e;
+    console.log(`클로드 실패, 45초 뒤 재시도: ${String(e.message).slice(0, 160)}`);
+    await new Promise((r) => setTimeout(r, 45000));
+    return runClaudeOnce(...a);
+  }
+}
+function runClaudeOnce(prompt, { see = "" } = {}) {
   const cmd = process.platform === "win32" ? "claude.cmd" : "claude";
   const tools = see ? ["--tools", "Read", "--allowedTools", "Read"] : ["--tools", '""'];
   const args = ["-p", "--model", MODEL, "--output-format", "text", ...tools, "--no-session-persistence"];

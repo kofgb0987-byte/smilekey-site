@@ -220,7 +220,17 @@ async function caseLinkOf(c) {
 }
 
 // ---------- 모델 호출 ----------
-function claude(prompt) {
+// 클로드 실행 파일이 자동 업데이트로 잠깐 사라지는 순간(2026-12-02·12-04 새벽 "claude.exe 를 찾을 수 없음") 같은
+// 일시 오류는 45초 뒤 한 번 더 한다. 시간 초과는 다시 하지 않는다.
+async function claude(...a) {
+  try { return await claudeOnce(...a); } catch (e) {
+    if (/타임아웃|시간 초과/.test(String(e && e.message))) throw e;
+    log("클로드 실패, 45초 뒤 재시도:", String(e.message).slice(0, 160));
+    await new Promise((r) => setTimeout(r, 45000));
+    return claudeOnce(...a);
+  }
+}
+function claudeOnce(prompt) {
   return new Promise((resolve, reject) => {
     const args = ["-p", "--model", MODEL, "--output-format", "text", "--tools", '""', "--no-session-persistence"];
     const child = spawn(process.platform === "win32" ? "claude.cmd" : "claude", args, { cwd: ROOT, shell: true, stdio: ["pipe", "pipe", "pipe"] });
@@ -229,6 +239,8 @@ function claude(prompt) {
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (err += d));
     child.on("close", (c) => { clearTimeout(timer); c === 0 && out.trim() ? resolve(out.trim()) : reject(new Error(err.slice(-400) || "claude 실패")); });
+    // 받는 곳 없는 stdin 쓰기 오류(EOF)는 작업기 전체를 죽인다(미트라 작업기 2026-11-24 사고). 실패 처리는 위 close 가 한다.
+    child.stdin.on("error", (e) => { err += `\n(stdin ${e.code || e.message})`; });
     child.stdin.end(prompt, "utf8");
   });
 }
