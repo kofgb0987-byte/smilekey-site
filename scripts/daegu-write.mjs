@@ -42,6 +42,10 @@ const model = String(opt("model", "opus"));
 const dry = flag("dry");
 const noThink = flag("no-think");
 const noResearch = flag("no-research");
+// 회차 종류(2026-12-12): --mode general|trend. 안 주면 시각으로 정한다 — 오전 회차는 대구 전반 소식, 오후 회차는 유행·얘깃거리.
+// 유행 회차 글만 인스타에 올린다. 유행 주제가 없는 날은 같은 회차 안에서 전반 소식으로 바꿔 쓴다(인스타는 안 올림).
+const kstHour = (new Date().getUTCHours() + 9) % 24;
+let mode = ["general", "trend"].includes(opt("mode", "")) ? opt("mode", "") : kstHour >= 14 ? "trend" : "general";
 const RESEARCH_TIMEOUT_MS = 420000;
 const AI_MODEL_TAG = `claude-${model}(sub)`;
 
@@ -62,15 +66,29 @@ async function api(pathname, { method = "POST", body, timeoutMs = 130000 } = {})
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const r = await fetch(`${BASE_URL}${pathname}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${SECRET}`,
-        "Content-Type": "application/json",
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: ctrl.signal,
-    });
+    // 연결조차 못 한 실패(주소 찾기·접속 실패)는 요청이 서버에 가지 않았으니 저장 호출이라도 다시 해도 두 번 발행되지 않는다.
+    // 2026-12-12 10시 회차가 "fetch failed" 한 번으로 통째로 빠졌다. 20초 간격으로 세 번까지.
+    let r;
+    for (let i = 1; ; i++) {
+      try {
+        r = await fetch(`${BASE_URL}${pathname}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${SECRET}`,
+            "Content-Type": "application/json",
+          },
+          body: body ? JSON.stringify(body) : undefined,
+          signal: ctrl.signal,
+        });
+        break;
+      } catch (e) {
+        const code = String((e && e.cause && (e.cause.code || e.cause.name)) || "");
+        const neverSent = /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT)$/.test(code);
+        if (!neverSent || i >= 3) { e.message = `${pathname} ${e.message}${code ? ` (${code})` : ""}`; throw e; }
+        log(`${pathname} 연결 실패(${i}/3, ${code}) 20초 뒤 재시도`);
+        await new Promise((res) => setTimeout(res, 20000));
+      }
+    }
     const text = await r.text();
     let json;
     try {
@@ -214,13 +232,19 @@ async function pauseBeforeRetry(attempt) {
 // ---------- 본체 ----------
 async function main() {
   const t0 = Date.now();
-  log(`daegu-write 시작 model=${model} dry=${dry} base=${BASE_URL}`);
+  log(`daegu-write 시작 mode=${mode} model=${model} dry=${dry} base=${BASE_URL}`);
 
   const attempts = [];
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     // 1) 후보 — 매 회차 새로 수집(4초). 직전 시도에서 소진된 링크는 서버가 빼서 준다.
-    const cand = await apiRetry("/api/cron/daegu-candidates");
+    const cand = await apiRetry(`/api/cron/daegu-candidates?mode=${mode}`);
+    if (cand.empty && mode === "trend") {
+      log(`유행 후보 없음(${cand.reason}) → 전반 소식으로 바꿈`);
+      attempts.push(`유행 후보 없음: ${cand.reason}`);
+      mode = "general";
+      continue;
+    }
     if (cand.empty) {
       log(`종료: ${cand.reason}`);
       return { ok: true, skipped: cand.reason, attempts };
@@ -237,6 +261,7 @@ async function main() {
       candidates: cand.candidates,
       today: cand.today,
       recentTitles: cand.recentTitles,
+      mode,
     });
     let raw;
     try {
@@ -252,6 +277,12 @@ async function main() {
       attempts.push(`AI 작성 실패: ${draft.error}`);
       log(`작성 파싱 실패: ${draft.error} — 앞부분: ${raw.slice(0, 200).replace(/\s+/g, " ")}`);
       await pauseBeforeRetry(attempt);
+      continue;
+    }
+    if (draft.skip && mode === "trend") {
+      log(`유행 주제 없음(${draft.reason}) → 전반 소식으로 바꿈`);
+      attempts.push(`유행 주제 없음: ${draft.reason}`);
+      mode = "general";
       continue;
     }
     if (draft.skip) {
@@ -283,7 +314,7 @@ async function main() {
     if (dry) {
       console.log("\n===== DRY RUN (저장 안 함) =====");
       console.log(JSON.stringify({ draft, findings: researched.findings, reviewRaw }, null, 2));
-      return { ok: true, dry: true, title: draft.title, attempts };
+      return { ok: true, dry: true, mode, title: draft.title, attempts };
     }
 
     // 4) 검증·저장 — 차단되면 서버가 소재를 소진했으므로 같은 수집분으로 재시도
@@ -292,8 +323,9 @@ async function main() {
     });
     if (saved.published) {
       log(`발행 완료: ${saved.title} id=${saved.id} isNew=${saved.isNew} ${Date.now() - t0}ms`);
-      const ig = saved.isNew ? await postInstagram(saved.id) : "새 글 아님";
-      return { ok: true, id: saved.id, title: saved.title, isNew: saved.isNew, ig, attempts };
+      // 인스타에는 유행 회차 글만 올린다(2026-12-12 사용자 지시). 전반 소식은 사이트에만.
+      const ig = !saved.isNew ? "새 글 아님" : mode === "trend" ? await postInstagram(saved.id) : "전반 소식이라 인스타 생략";
+      return { ok: true, mode, id: saved.id, title: saved.title, isNew: saved.isNew, ig, attempts };
     }
     if (saved.skipped) {
       log(`서버 스킵: ${saved.reason}`);

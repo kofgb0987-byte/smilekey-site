@@ -40,7 +40,9 @@ export default async function handler(req, res) {
     const timings = {};
 
     // 수집 4일: 축제 예고 기사가 행사 직전에 범위 밖으로 밀리지 않게
-    const all = await collectAllCandidates({ days: 4 });
+    // 유행 회차(?mode=trend)는 유행 검색어로, 가게·팝업 글은 며칠에 걸쳐 올라오므로 7일치를 본다
+    const mode = String(req.query?.mode || req.body?.mode || "") === "trend" ? "trend" : "general";
+    const all = await collectAllCandidates({ days: mode === "trend" ? 7 : 4, mode });
     timings.collect = Date.now() - t0;
     if (!all.length) {
       return res.status(200).json({ ok: true, empty: true, reason: "후보 없음(수집 0건)" });
@@ -81,6 +83,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       batch,
+      mode,
       today,
       candidates: fresh.map((c) => ({ ...compact(c), description: c.description || "" })),
       recentTitles,
