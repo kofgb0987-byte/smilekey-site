@@ -198,12 +198,12 @@ async function researchAndRewrite(draft, cand) {
 // ---------- 인스타그램 ----------
 // 새 글이 발행되면 카드 묶음으로 올린다(scripts/daegu-ig.mjs). 계정이 연결돼 있을 때만 돌고,
 // 여기서 실패해도 사이트 발행 결과는 바꾸지 않는다.
-function postInstagram(id) {
+function postInstagram(id, trend = false) {
   const script = path.join(HERE, "daegu-ig.mjs");
   const social = path.resolve(ROOT, "..", "infra", "daegu-social.env");
   if (!existsSync(script) || !existsSync(social)) return Promise.resolve("계정 미연결");
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [script, "--id", id, "--model", model], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [script, "--id", id, "--model", model, ...(trend ? ["--trend"] : [])], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     // 표지 사진을 새로 만들어야 하면 그래픽카드 쓸 수 있는 시간(매시 25분~)까지 기다리므로 넉넉히 둔다
     const timer = setTimeout(() => { child.kill(); resolve("시간 초과"); }, 50 * 60000);
@@ -324,7 +324,7 @@ async function main() {
     if (saved.published) {
       log(`발행 완료: ${saved.title} id=${saved.id} isNew=${saved.isNew} ${Date.now() - t0}ms`);
       // 인스타에는 유행 회차 글만 올린다(2026-12-12 사용자 지시). 전반 소식은 사이트에만.
-      const ig = !saved.isNew ? "새 글 아님" : mode === "trend" ? await postInstagram(saved.id) : "전반 소식이라 인스타 생략";
+      const ig = !saved.isNew ? "새 글 아님" : mode === "trend" ? await postInstagram(saved.id, true) : "전반 소식이라 인스타 생략";
       return { ok: true, mode, id: saved.id, title: saved.title, isNew: saved.isNew, ig, attempts };
     }
     if (saved.skipped) {

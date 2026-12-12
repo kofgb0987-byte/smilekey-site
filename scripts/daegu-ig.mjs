@@ -41,6 +41,8 @@ const argv = process.argv.slice(2);
 const flag = (n) => argv.includes(`--${n}`);
 const opt = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : d; };
 const DRY = flag("dry"), FORCE = flag("force"), NOW = flag("now"), NO_GEN = flag("no-gen"), REPLACE = flag("replace");
+// --trend(2026-12-12): 유행·얘깃거리 회차 글 — 말투는 가볍게, 표지는 사진을 화면 가득, 안쪽 장은 색 바탕. 사건·사고 글에는 적용하지 않는다.
+const TREND = flag("trend");
 const ART_ROOT = path.resolve(ROOT, "..", "local-art");
 const ART_PY = path.join(ART_ROOT, ".venv", "Scripts", "python.exe");
 const ART_GEN = path.join(ART_ROOT, "scripts", "gen_art.py");
@@ -114,6 +116,18 @@ function runClaudeOnce(prompt, { see = "" } = {}) {
   });
 }
 
+
+const TREND_TONE = `
+이 글은 **유행·얘깃거리 회차** 글이다. 20~30대가 넘기다 멈추고 친구에게 보낼 만하게, 아래 말투 규칙이 위 규칙보다 먼저다(사실 규칙은 그대로 지킨다).
+- 말투: 친구가 알려 주는 느낌의 가벼운 존댓말("~래요", "~했대요", "~라던데요"). 신문 제목체·보도자료 말투("~실시", "~개최", "~확보") 금지.
+- lead: 넘기던 손을 멈추게 하는 한마디. 16자 이내. 예: "이거 아직 몰라요?", "요즘 대구에서 줄 서는 것", "주말에 여기 어때요". 이모지 1개까지 써도 된다. 없는 일을 부풀리는 말("역대급", "미쳤다", "충격")은 금지.
+- cover: 궁금해서 넘겨 보게 되는 말로. 핵심 낱말(가게·메뉴·캐릭터·사람 이름)은 꼭 넣는다. 예: "대구도 새벽 줄\\n치이카와 해피밀".
+- points 의 kicker 는 말하듯: "그래서 뭔데", "어디서", "얼마", "언제까지", "꿀팁", "이건 알고 가기". 첫 장은 "이게 왜 화제인지"를 한 장으로.
+- 마지막 point 는 가 보거나 사려는 사람이 바로 쓸 정보(위치·시간·값·주의할 점) 한 장.
+- caption: 첫 줄은 궁금하게 만드는 한 문장, 마지막 줄은 댓글·공유를 부르는 질문 한 줄(예: "같이 갈 사람 태그해 주세요", "벌써 가 본 분 있어요?"). 이모지 2개까지.
+- hashtags: 대구 + 주제 낱말에 더해 사람들이 실제로 찾는 말(대구핫플, 대구맛집, 대구카페, 동성로, 대구가볼만한곳 중 글에 맞는 것만).
+`;
+
 function buildPrompt(post) {
   return `아래 "대구 소식" 글을 인스타그램 카드 묶음(이미지 여러 장)용 글귀로 줄여라.
 지역 소식 인기 계정처럼 표지는 한눈에 읽히는 굵은 제목으로, 안쪽 장은 짧고 또렷하게 쓴다.
@@ -136,6 +150,7 @@ function buildPrompt(post) {
 - caption: 인스타 본문. 2~4줄, 줄마다 한 문장. 첫 줄은 표지와 같은 핵심. 해시태그·주소(URL) 넣지 않는다.
 - hashtags: 6~8개, "#" 없이 낱말만. 대구 관련 + 글 주제. 띄어쓰기 없는 낱말.
 
+${TREND ? TREND_TONE : ""}
 JSON 하나만 출력: {"serious":false,"lead":"","cover":"","highlight":"","sub":"","points":[{"kicker":"","text":""}],"caption":"","hashtags":[""]}
 
 [글]
@@ -288,7 +303,7 @@ async function generatePhoto(cards, post, dir) {
 - 사람은 꼭 필요할 때만, 멀리서 작게 또는 뒷모습으로. 실존 인물, 기관 로고, 간판·현수막의 글자는 요구하지 않는다.
 - 글에 없는 사건이나 장면을 꾸며 내지 않는다. 주제를 떠올리게 하는 평범한 풍경·사물로.
 - 생성기는 글자와 복잡한 기계를 잘 못 그린다. 화면·안내판·간판·기계 장치가 주인공인 장면은 피하고, 넓게 잡은 단순한 풍경(거리, 주차된 차들, 공원, 시장 골목, 건물 안 공간, 음식, 자연)으로 주제를 보여 준다.
-- 영어 40단어 이내, 쉼표로 이어진 구절. 맨 앞에 가장 중요한 대상을 둔다.
+${TREND ? "- 이 글은 유행·먹을거리·놀거리 글이다. 음식이면 먹음직스럽게 가까이서, 장소면 가 보고 싶게, 밝고 선명한 색감으로(인스타 맛집·핫플 사진 느낌). 캐릭터·상표가 주제면 그것을 그리지 말고 그것을 파는 가게 분위기나 줄 선 거리 같은 주변 장면으로.\n" : ""}- 영어 40단어 이내, 쉼표로 이어진 구절. 맨 앞에 가장 중요한 대상을 둔다.
 JSON만 출력: {"prompt":"..."}
 
 제목: ${post.title}
@@ -397,8 +412,10 @@ function cardHtml(kind, i, total, look, d) {
     </div>`;
   } else {
     body = `<div class="inner end">
-      <div class="fit grow center"><p class="cta1">자세한 내용과 출처는</p><p class="cta2">프로필 링크</p>
-      <p class="cta3">${SITE}</p><p class="cta4">대구 소식을 매일 정리해 올립니다<br>저장해 두면 다시 보기 편해요</p></div>
+      <div class="fit grow center">${look.trend
+        ? `<p class="cta1">같이 갈 친구한테</p><p class="cta2">공유하기</p><p class="cta3">자세한 내용·출처는 프로필 링크</p><p class="cta4">요즘 대구에서 뜨는 것만 골라 올려요<br>저장해 두면 주말에 꺼내 보기 좋아요</p>`
+        : `<p class="cta1">자세한 내용과 출처는</p><p class="cta2">프로필 링크</p>
+      <p class="cta3">${SITE}</p><p class="cta4">대구 소식을 매일 정리해 올립니다<br>저장해 두면 다시 보기 편해요</p>`}</div>
       <div class="foot"><span><i></i>대구 소식</span><span>${esc(HANDLE ? "@" + HANDLE : "")}</span></div>
     </div>`;
   }
@@ -441,6 +458,32 @@ h1 em{font-style:normal;color:${hl}}
 .foot span:first-child{display:flex;align-items:center;gap:12px}
 .foot i{width:16px;height:16px;border-radius:50%;background:${serious ? "#2B2F36" : accent}}
 .foot span:last-child{color:#8A8F98;font-weight:600}
+${look.trend ? `
+/* 유행 회차: 사진을 화면 가득, 기울인 이름표, 안쪽 장은 색 바탕에 흰 말풍선 */
+.cover.has-photo .blur{display:none}
+.cover.has-photo .shot{top:0;height:100%}
+.cover.has-photo .shade{height:880px;background:linear-gradient(180deg,transparent 0%,rgba(8,9,11,.74) 30%,rgba(8,9,11,.96) 100%)}
+.cover.has-photo .credit{top:auto;bottom:16px;left:56px;right:auto;font-size:20px}
+.cover.has-photo .head{height:620px}
+.cover.no-photo .glow{background:linear-gradient(150deg,${accent} 0%,#FF3D81 48%,#7B4DFF 100%)}
+.cover.no-photo .shade{background:linear-gradient(180deg,transparent 0%,rgba(8,9,11,.5) 100%)}
+.badge{background:#fff;color:#111;padding:10px 22px 10px 18px;border-radius:999px;text-shadow:none;font-size:34px}
+.badge i{box-shadow:none}
+.lead{background:${YELLOW};color:#111;font-weight:900;font-size:44px;border-radius:999px;padding:12px 28px;transform:rotate(-2.5deg);transform-origin:left bottom;box-shadow:0 8px 22px rgba(0,0,0,.35)}
+h1{font-size:${photo ? 108 : 122}px;letter-spacing:-4px;line-height:1.13}
+h1 em{background:${accent};color:#fff;padding:0 14px;border-radius:14px;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.swipe{background:#fff;color:#111;padding:10px 24px;border-radius:999px;bottom:40px}
+.inner{border-top:0;background:${accent};padding:60px 56px 52px}
+.inner .top{color:rgba(255,255,255,.85);border-bottom:0;padding-bottom:18px}
+.inner .pg{color:#fff}
+.inner .grow{background:#fff;border-radius:44px;padding:64px 56px;box-shadow:0 14px 0 rgba(0,0,0,.16)}
+.kicker{background:${YELLOW};color:#111;border-radius:999px;transform:rotate(-2deg)}
+.text b{background:linear-gradient(transparent 55%,${YELLOW} 55%)}
+.inner .foot{color:#fff;margin-top:34px}
+.inner .foot i{background:#fff}
+.inner .foot span:last-child{color:rgba(255,255,255,.8)}
+.cta2{background:linear-gradient(transparent 55%,${YELLOW} 55%)}
+` : ""}
 </style></head><body>${body}</body></html>`;
 }
 
@@ -449,6 +492,7 @@ async function render(cards, post, dir, photo) {
   const look = {
     accent: ACCENTS[parseInt(post.id.slice(0, 6), 16) % ACCENTS.length],
     photo, serious: cards.serious, title: cards.cover.replace(/\n/g, " "),
+    trend: TREND && !cards.serious,
   };
   const pages = [
     ["cover", { ...cards, date: String(post.date || "").slice(5).replace("-", ".") }],
