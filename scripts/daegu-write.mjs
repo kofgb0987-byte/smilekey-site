@@ -12,7 +12,7 @@
 // 시크릿: infra/wsl/smilekey/cron.env 의 CRON_SECRET (또는 환경변수 CRON_SECRET)
 
 import { spawn } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,7 +28,7 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const BASE_URL = process.env.SMILEKEY_BASE_URL || "https://smilekey.me";
-const MAX_ATTEMPTS = 3;
+let MAX_ATTEMPTS = 3;
 const CLI_TIMEOUT_MS = 240000;
 
 // ---------- 인자 ----------
@@ -46,6 +46,14 @@ const noResearch = flag("no-research");
 // 유행 회차 글만 인스타에 올린다. 유행 주제가 없는 날은 같은 회차 안에서 전반 소식으로 바꿔 쓴다(인스타는 안 올림).
 const kstHour = (new Date().getUTCHours() + 9) % 24;
 let mode = ["general", "trend"].includes(opt("mode", "")) ? opt("mode", "") : kstHour >= 14 ? "trend" : "general";
+// 인스타는 하루도 쉬면 안 된다(2026-12-13 사용자 지시).
+//  - 유행 회차는 시도를 5번까지 하고, 유행 주제가 세 번 막힌 뒤에야 전반 소식으로 바꾼다.
+//  - 유행 회차에서 전반 소식으로 바뀌어 나간 글도 인스타에 올린다(예전 모양으로).
+//  - 그래도 유행 회차가 빈 날은 다음 전반 회차 글을 인스타에 올린다(마지막 인스타 게시가 20시간 넘게 전이면).
+const slotTrend = mode === "trend";
+if (slotTrend) MAX_ATTEMPTS = 5;
+const IG_MARK = path.resolve(ROOT, "..", "infra", "daegu-ig", "last_post.json");
+const igHoursAgo = () => { try { return (Date.now() - JSON.parse(readFileSync(IG_MARK, "utf8")).at) / 3600000; } catch { return Infinity; } };
 const RESEARCH_TIMEOUT_MS = 420000;
 const AI_MODEL_TAG = `claude-${model}(sub)`;
 
@@ -245,7 +253,7 @@ async function main() {
   // 유행 회차에서 고른 주제가 두 번 막히면(확인 안 됨·근거 부족·중복) 남은 시도는 전반 소식으로 쓴다 — 회차가 통째로 비지 않게.
   let trendBlocks = 0;
   const trendBlocked = () => {
-    if (mode === "trend" && ++trendBlocks >= 2) { log("유행 주제가 두 번 막힘 → 남은 시도는 전반 소식으로"); mode = "general"; }
+    if (mode === "trend" && ++trendBlocks >= 3) { log("유행 주제가 세 번 막힘 → 남은 시도는 전반 소식으로"); mode = "general"; }
   };
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -346,7 +354,15 @@ async function main() {
     if (saved.published) {
       log(`발행 완료: ${saved.title} id=${saved.id} isNew=${saved.isNew} ${Date.now() - t0}ms`);
       // 인스타에는 유행 회차 글만 올린다(2026-12-12 사용자 지시). 전반 소식은 사이트에만.
-      const ig = !saved.isNew ? "새 글 아님" : mode === "trend" ? await postInstagram(saved.id, true) : "전반 소식이라 인스타 생략";
+      const stale = igHoursAgo();
+      const ig = !saved.isNew ? "새 글 아님"
+        : mode === "trend" ? await postInstagram(saved.id, true)
+        : slotTrend ? await postInstagram(saved.id, false)  // 유행 주제를 못 찾아 전반 소식으로 나간 글 — 인스타는 쉬지 않는다
+        : stale >= 20 ? await postInstagram(saved.id, false)  // 지난 유행 회차가 비었던 날
+        : "전반 소식이라 인스타 생략";
+      if (/"ok":true/.test(String(ig)) && !/"dry":true/.test(String(ig))) {
+        try { writeFileSync(IG_MARK, JSON.stringify({ at: Date.now(), id: saved.id, mode })); } catch (e) { log(`인스타 게시 시각 기록 실패: ${e.message}`); }
+      }
       return { ok: true, mode, id: saved.id, title: saved.title, isNew: saved.isNew, ig, attempts };
     }
     if (saved.skipped) {
