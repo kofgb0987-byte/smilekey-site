@@ -242,6 +242,11 @@ async function main() {
   log(`daegu-write 시작 mode=${mode} model=${model} dry=${dry} base=${BASE_URL}`);
 
   const attempts = [];
+  // 유행 회차에서 고른 주제가 두 번 막히면(확인 안 됨·근거 부족·중복) 남은 시도는 전반 소식으로 쓴다 — 회차가 통째로 비지 않게.
+  let trendBlocks = 0;
+  const trendBlocked = () => {
+    if (mode === "trend" && ++trendBlocks >= 2) { log("유행 주제가 두 번 막힘 → 남은 시도는 전반 소식으로"); mode = "general"; }
+  };
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     // 1) 후보 — 매 회차 새로 수집(4초). 직전 시도에서 소진된 링크는 서버가 빼서 준다.
@@ -304,6 +309,7 @@ async function main() {
     if (researched.unconfirmed) {
       // 서버에 그대로 넘겨 "근거 부족"으로 막히게 한다 → 그 소재가 소진돼 다음 시도는 다른 주제를 고른다
       attempts.push(`확인 안 됨: ${draft.title}`);
+      trendBlocked();
       if (!dry) {
         try { await api("/api/cron/daegu-save", { body: { batch, draft, reviewRaw: null, aiModel: AI_MODEL_TAG } }); }
         catch (e) { log(`소재 소진 요청 실패: ${e.message}`); }
@@ -348,6 +354,7 @@ async function main() {
       return { ok: true, skipped: saved.reason, attempts };
     }
     attempts.push(saved.reason || "차단(이유 없음)");
+    trendBlocked();
     log(`차단: ${saved.reason}`);
   }
 
