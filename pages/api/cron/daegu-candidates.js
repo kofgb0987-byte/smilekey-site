@@ -77,7 +77,7 @@ export default async function handler(req, res) {
 
     // 이 회차 스냅샷을 저장 — 저장 단계가 "모델이 실제로 본 후보"로 검증하도록
     const t3 = Date.now();
-    const batch = await saveBatch({ fresh: fresh.map(compact), recentTitles, today });
+    const batch = await saveBatch({ fresh: fresh.map(compact), recentTitles, today, mode });
     timings.batch = Date.now() - t3;
 
     return res.status(200).json({

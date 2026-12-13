@@ -34,10 +34,10 @@ export default async function handler(req, res) {
     if (draft.error) return res.status(400).json({ ok: false, error: draft.error });
     if (draft.skip) return res.status(200).json({ ok: true, published: false, skipped: true, reason: draft.reason });
 
-    const { all, fresh, recentTitles, today } = batch;
+    const { all, fresh, recentTitles, today, mode } = batch;
     const review = judgeReview(body.reviewRaw || null, today);
 
-    const verdict = await validateDraft({ draft, fresh, recentTitles, review, today });
+    const verdict = await validateDraft({ draft, fresh, recentTitles, review, today, mode });
     if (!verdict.ok) {
       return res.status(200).json({ ok: true, published: false, reason: verdict.reason });
     }
