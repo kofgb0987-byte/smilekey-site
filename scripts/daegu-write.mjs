@@ -12,7 +12,7 @@
 // 시크릿: infra/wsl/smilekey/cron.env 의 CRON_SECRET (또는 환경변수 CRON_SECRET)
 
 import { spawn } from "node:child_process";
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -50,6 +50,15 @@ let mode = ["general", "trend"].includes(opt("mode", "")) ? opt("mode", "") : ks
 //  - 유행 회차는 시도를 5번까지 하고, 유행 주제가 세 번 막힌 뒤에야 전반 소식으로 바꾼다.
 //  - 유행 회차에서 전반 소식으로 바뀌어 나간 글도 인스타에 올린다(예전 모양으로).
 //  - 그래도 유행 회차가 빈 날은 다음 전반 회차 글을 인스타에 올린다(마지막 인스타 게시가 20시간 넘게 전이면).
+// 운영자가 정해 준 주제(2026-12-13): infra/daegu-ig/next_topic.json {date, topic, q} — 그 날짜의 유행 회차가 이 주제로 쓰고, 발행되면 파일을 지운다.
+// 손으로는 --topic "주제" --q "검색어|검색어".
+const TOPIC_FILE = path.resolve(ROOT, "..", "infra", "daegu-ig", "next_topic.json");
+const kstDate = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+let pinned = opt("topic", "") ? { topic: String(opt("topic", "")), q: String(opt("q", opt("topic", ""))), cli: true } : null;
+if (!pinned && mode === "trend") {
+  try { const t = JSON.parse(readFileSync(TOPIC_FILE, "utf8").replace(/^﻿/, "")); if (t.date === kstDate && t.topic) pinned = { topic: String(t.topic), q: String(t.q || t.topic) }; } catch {}
+}
+if (pinned) mode = "trend";
 const slotTrend = mode === "trend";
 if (slotTrend) MAX_ATTEMPTS = 5;
 const IG_MARK = path.resolve(ROOT, "..", "infra", "daegu-ig", "last_post.json");
@@ -258,7 +267,9 @@ async function main() {
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     // 1) 후보 — 매 회차 새로 수집(4초). 직전 시도에서 소진된 링크는 서버가 빼서 준다.
-    const cand = await apiRetry(`/api/cron/daegu-candidates?mode=${mode}`);
+    if (pinned && (attempt > 3 || mode !== "trend")) { log(`정해 준 주제가 막힘 → 평소 방식으로: ${pinned.topic}`); attempts.push(`정해 준 주제 막힘: ${pinned.topic}`); pinned = null; }
+    const cand = await apiRetry(`/api/cron/daegu-candidates?mode=${mode}${pinned ? `&q=${encodeURIComponent(pinned.q)}` : ""}`);
+    if (cand.empty && pinned) { log(`정해 준 주제 후보 없음(${cand.reason}) → 평소 방식으로`); attempts.push(`정해 준 주제 후보 없음`); pinned = null; continue; }
     if (cand.empty && mode === "trend") {
       log(`유행 후보 없음(${cand.reason}) → 전반 소식으로 바꿈`);
       attempts.push(`유행 후보 없음: ${cand.reason}`);
@@ -282,6 +293,7 @@ async function main() {
       today: cand.today,
       recentTitles: cand.recentTitles,
       mode,
+      topic: pinned ? pinned.topic : "",
     });
     let raw;
     try {
@@ -299,6 +311,7 @@ async function main() {
       await pauseBeforeRetry(attempt);
       continue;
     }
+    if (draft.skip && pinned) { log(`정해 준 주제로 못 씀(${draft.reason}) → 평소 방식으로`); attempts.push(`정해 준 주제 못 씀: ${draft.reason}`); pinned = null; continue; }
     if (draft.skip && mode === "trend") {
       log(`유행 주제 없음(${draft.reason}) → 전반 소식으로 바꿈`);
       attempts.push(`유행 주제 없음: ${draft.reason}`);
@@ -353,6 +366,7 @@ async function main() {
     });
     if (saved.published) {
       log(`발행 완료: ${saved.title} id=${saved.id} isNew=${saved.isNew} ${Date.now() - t0}ms`);
+      if (pinned && !pinned.cli) { try { unlinkSync(TOPIC_FILE); } catch {} }
       // 인스타에는 유행 회차 글만 올린다(2026-12-12 사용자 지시). 전반 소식은 사이트에만.
       const stale = igHoursAgo();
       const ig = !saved.isNew ? "새 글 아님"

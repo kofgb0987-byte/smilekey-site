@@ -42,7 +42,9 @@ export default async function handler(req, res) {
     // 수집 4일: 축제 예고 기사가 행사 직전에 범위 밖으로 밀리지 않게
     // 유행 회차(?mode=trend)는 유행 검색어로, 가게·팝업 글은 며칠에 걸쳐 올라오므로 7일치를 본다
     const mode = String(req.query?.mode || req.body?.mode || "") === "trend" ? "trend" : "general";
-    const all = await collectAllCandidates({ days: mode === "trend" ? 7 : 4, mode });
+    // 운영자가 정한 주제(?q=검색어|검색어): 그 검색어로만, 45일치를 본다(운행·시행 안내 기사는 몇 주 전 것이 많다)
+    const only = String(req.query?.q || req.body?.q || "").split("|").map((s) => s.trim()).filter((s) => s.length >= 2 && s.length <= 40).slice(0, 4);
+    const all = await collectAllCandidates(only.length ? { days: 45, mode, only } : { days: mode === "trend" ? 7 : 4, mode });
     timings.collect = Date.now() - t0;
     if (!all.length) {
       return res.status(200).json({ ok: true, empty: true, reason: "후보 없음(수집 0건)" });
