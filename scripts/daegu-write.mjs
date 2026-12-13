@@ -166,13 +166,20 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 // 작성 모델이 "후보만으로는 독자가 궁금해할 것을 못 채웠다"(gaps)고 한 글만 조사한다.
 // 조사에서 확인한 사실로 글을 다시 쓰고, 확인한 페이지는 출처로 붙인다. 어느 단계든 실패하면 원래 초안을 그대로 쓴다.
 async function researchAndRewrite(draft, cand) {
+  // 유행 회차에서 근거가 글 하나뿐이면 조사로 다른 출처가 같은 일을 확인해 줘야 한다(2026-12-13).
+  // 확인이 안 되면 extra_sources 를 비운 채 넘겨 서버가 "근거 부족"으로 막고 그 소재를 소진하게 한다.
+  const needConfirm = mode === "trend" && draft.used_links.length < 2;
   if (noResearch || !draft.gaps.length) return { draft, findings: [] };
   log(`조사할 것 ${draft.gaps.length}개: ${draft.gaps.join(" / ")}`);
   let findings = [];
   try {
-    const raw = await runClaude(buildResearchPrompt({ post: draft, candidates: cand.candidates, today: cand.today }), { web: true, timeoutMs: RESEARCH_TIMEOUT_MS });
+    const raw = await runClaude(buildResearchPrompt({ post: draft, candidates: cand.candidates, today: cand.today, needConfirm }), { web: true, timeoutMs: RESEARCH_TIMEOUT_MS });
     const obj = extractJson(raw);
     findings = normalizeFindings(obj);
+    if (needConfirm && obj?.confirmed !== true) {
+      log(`다른 출처로 확인 안 됨 → 이 주제는 발행하지 않음: "${draft.title}"`);
+      return { draft: { ...draft, extra_sources: [] }, findings: [], unconfirmed: true };
+    }
     log(`조사 결과 ${findings.length}건, 못 찾음 ${Array.isArray(obj?.unresolved) ? obj.unresolved.length : "?"}건`);
   } catch (e) {
     log(`조사 실패(초안 그대로): ${e.message}`);
@@ -294,6 +301,15 @@ async function main() {
     // 2-1) 인터넷 조사 — 작성 모델이 필요하다고 한 경우에만
     const researched = await researchAndRewrite(draft, cand);
     draft = researched.draft;
+    if (researched.unconfirmed) {
+      // 서버에 그대로 넘겨 "근거 부족"으로 막히게 한다 → 그 소재가 소진돼 다음 시도는 다른 주제를 고른다
+      attempts.push(`확인 안 됨: ${draft.title}`);
+      if (!dry) {
+        try { await api("/api/cron/daegu-save", { body: { batch, draft, reviewRaw: null, aiModel: AI_MODEL_TAG } }); }
+        catch (e) { log(`소재 소진 요청 실패: ${e.message}`); }
+      }
+      continue;
+    }
 
     // 3) 팩트체크 — 판정 자체는 서버(judgeReview)가 한다. 여기선 모델 원본만 확보.
     let reviewRaw = null;
