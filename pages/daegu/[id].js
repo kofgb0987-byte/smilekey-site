@@ -2,7 +2,7 @@
 import Head from "next/head";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { listDaeguIds, getDaeguPost } from "../../lib/redis";
+import { listDaeguIds, getDaeguPost, readRetry } from "../../lib/redis";
 
 const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://smilekey.me";
 const PHONE = "010-3503-6919";
@@ -36,7 +36,7 @@ export async function getStaticPaths() {
 
 export async function getStaticProps({ params }) {
   // Redis 일시 장애는 throw로 기존 캐시 유지 — catch→notFound는 404 영구 박제(8/5 archive 실사고)
-  const item = await getDaeguPost(params.id);
+  const item = await readRetry(() => getDaeguPost(params.id));
   if (!item || !item.title) return { notFound: true, revalidate: 60 };
   // 2026-10-23: 3600→86400. 글은 발행 후 안 바뀌고, 이미지 교체·삭제는 크론이 on-demand revalidate — Hobby Fluid CPU 78% 대응
   return { props: { item: { ...item, id: params.id } }, revalidate: 86400 };

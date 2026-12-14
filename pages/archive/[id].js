@@ -1,7 +1,7 @@
 // pages/archive/[id].js
 import Head from "next/head";
 import Link from "next/link";
-import { getSummary, listSummaryIds } from "../../lib/redis";
+import { getSummary, listSummaryIds, readRetry } from "../../lib/redis";
 import { findGuideForTitle } from "../../lib/guide";
 import { useState } from "react";
 
@@ -24,7 +24,7 @@ export async function getStaticProps({ params }) {
   const { id } = params;
   // ⚠️ Redis 일시 장애를 catch→notFound로 바꾸면 404가 무기한 캐시로 박제된다(8/5 실사고).
   //    에러는 throw해서 기존 캐시 페이지를 유지하고, 진짜 없음만 404(60s 재검증).
-  const item = await getSummary(id);
+  const item = await readRetry(() => getSummary(id));
   if (!item || !item.title) return { notFound: true, revalidate: 60 };
   // 이 사례의 차종·상황에 맞는 안내 가이드 — 사례 글에서 가이드로 내부 링크(가이드 색인·순위용)
   const guide = findGuideForTitle(item.title);
