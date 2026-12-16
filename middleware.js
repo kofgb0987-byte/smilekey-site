@@ -1,7 +1,6 @@
 // middleware.js — 봇(AI·검색·미리보기) 방문을 Redis에 집계한다. (2026-09-24)
 // 목적: AI 크롤러(GPTBot·ClaudeBot·PerplexityBot…)가 실제로 어떤 페이지를 읽어 가는지 보기 위한 측정.
-// 사람 요청은 UA 정규식 한 번으로 통과하고 아무것도 하지 않는다. 봇이면 응답을 기다리지 않고(waitUntil)
-// Redis에 HINCRBY 한 번. Redis가 죽어 있어도 응답에는 영향 없음(2.5초 타임아웃, 실패 무시).
+// 모든 화면 요청을 응답을 기다리지 않고(waitUntil) Redis에 한 번 적는다(봇은 봇 집계에도). Redis가 죽어 있어도 응답에는 영향 없음(2.5초 타임아웃, 실패 무시).
 // 키: smilekey:bots:<YYYYMMDD>          해시 봇→횟수        90일 보관
 //     smilekey:bots:<YYYYMMDD>:paths    해시 봇|경로→횟수   45일 보관
 // 조회: node infra/tmp/bot_report.mjs [일수] [smilekey|mitra]
@@ -49,34 +48,51 @@ function classify(ua) {
   return null;
 }
 
-function kstDay() {
-  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, "");
+// 봇 목록에 안 잡히는 방문까지 시간대별로 센다(2026-12-16). 12/15 17~19시에 함수 호출이 평소의 7배로 뛰었는데
+// 봇 집계에는 안 보여 누구인지 알 수 없었음. 키(전부 KST):
+//   smilekey:hits:<YYYYMMDD>      해시 "HH|분류|나라"→횟수   분류 = 봇 라벨 / browser / tool(브라우저가 아닌 프로그램)   30일
+//   smilekey:hits:<YYYYMMDD>:who  해시 "HH|IP 앞 세 자리|UA 앞 60자"→횟수   사람·tool만, 3일 뒤 지움
+// 조회: node infra/tmp/hits_report.mjs [YYYYMMDD]
+const TOOL = /bot|crawl|spider|scrap|fetch|http|python|curl|wget|node|axios|java|go-|headless|lighthouse|monitor|preview/i;
+
+function kstNow() {
+  const d = new Date(Date.now() + 9 * 3600 * 1000).toISOString();
+  return { day: d.slice(0, 10).replace(/-/g, ""), hour: d.slice(11, 13) };
 }
 
 export function middleware(req, event) {
-  const bot = classify(req.headers.get("user-agent") || "");
-  if (!bot) return NextResponse.next();
+  const ua = req.headers.get("user-agent") || "";
+  const bot = classify(ua);
 
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (url && token) {
-    const day = kstDay();
+    const { day, hour } = kstNow();
     const path = req.nextUrl.pathname.slice(0, 120);
-    const k = `${PREFIX}:bots:${day}`;
-    const kp = `${k}:paths`;
-    const body = JSON.stringify([
-      ["HINCRBY", k, bot, "1"],
-      ["EXPIRE", k, "7776000"],
-      ["HINCRBY", kp, `${bot}|${path}`, "1"],
-      ["EXPIRE", kp, "3888000"],
-    ]);
+    const country = req.headers.get("x-vercel-ip-country") || "??";
+    const kind = bot || (!ua || TOOL.test(ua) ? "tool" : "browser");
+    const kh = `${PREFIX}:hits:${day}`;
+    const cmds = [
+      ["HINCRBY", kh, `${hour}|${kind}|${country}`, "1"],
+      ["EXPIRE", kh, "2592000"],
+    ];
+    if (bot) {
+      const k = `${PREFIX}:bots:${day}`;
+      const kp = `${k}:paths`;
+      cmds.push(["HINCRBY", k, bot, "1"], ["EXPIRE", k, "7776000"], ["HINCRBY", kp, `${bot}|${path}`, "1"], ["EXPIRE", kp, "3888000"]);
+    } else {
+      const ip = (req.headers.get("x-forwarded-for") || "").split(",")[0].trim();
+      const net = ip.includes(":") ? ip.split(":").slice(0, 3).join(":") : ip.split(".").slice(0, 3).join(".");
+      const kw = `${kh}:who`;
+      cmds.push(["HINCRBY", kw, `${hour}|${net}|${ua.slice(0, 60)}`, "1"], ["EXPIRE", kw, "259200"]);
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 2500);
     event.waitUntil(
       fetch(`${url.replace(/\/$/, "")}/pipeline`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body,
+        body: JSON.stringify(cmds),
         signal: ctrl.signal,
       })
         .catch(() => {})
@@ -84,7 +100,7 @@ export function middleware(req, event) {
     );
   }
   const res = NextResponse.next();
-  res.headers.set("x-bot", bot); // curl 검증용
+  if (bot) res.headers.set("x-bot", bot); // curl 검증용
   return res;
 }
 
