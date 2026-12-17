@@ -48,7 +48,7 @@ const kstHour = (new Date().getUTCHours() + 9) % 24;
 let mode = ["general", "trend"].includes(opt("mode", "")) ? opt("mode", "") : kstHour >= 14 ? "trend" : "general";
 // 인스타는 하루도 쉬면 안 된다(2026-12-13 사용자 지시).
 //  - 유행 회차는 시도를 5번까지 하고, 유행 주제가 세 번 막힌 뒤에야 전반 소식으로 바꾼다.
-//  - 유행 회차에서 전반 소식으로 바뀌어 나간 글도 인스타에 올린다(예전 모양으로).
+//  - 유행 회차에서 전반 소식으로 바뀌어 나간 글은 마지막 인스타 게시가 20시간 넘게 전일 때만 올린다(12/17 수정).
 //  - 그래도 유행 회차가 빈 날은 다음 전반 회차 글을 인스타에 올린다(마지막 인스타 게시가 20시간 넘게 전이면).
 // 운영자가 정해 준 주제(2026-12-13): infra/daegu-ig/next_topic.json {date, topic, q} — 그 날짜의 유행 회차가 이 주제로 쓰고, 발행되면 파일을 지운다.
 // 손으로는 --topic "주제" --q "검색어|검색어".
@@ -371,8 +371,10 @@ async function main() {
       const stale = igHoursAgo();
       const ig = !saved.isNew ? "새 글 아님"
         : mode === "trend" ? await postInstagram(saved.id, true)
-        : slotTrend ? await postInstagram(saved.id, false)  // 유행 주제를 못 찾아 전반 소식으로 나간 글 — 인스타는 쉬지 않는다
-        : stale >= 20 ? await postInstagram(saved.id, false)  // 지난 유행 회차가 비었던 날
+        // 전반 소식은 인스타가 20시간 넘게 비었을 때만 올린다(하루도 쉬지 않게 하는 최소한).
+        // 2026-12-17: 유행 회차가 전반 소식으로 바뀐 글을 무조건 올리다 보니 같은 날 오전에 전반 소식 두 편(곶감 축제·군위 도로 확장)이 연달아 올라갔음.
+        : stale >= 20 ? await postInstagram(saved.id, false)
+        : slotTrend ? "유행 주제를 못 찾아 전반 소식으로 나간 글 — 오늘 이미 인스타에 올려서 생략"
         : "전반 소식이라 인스타 생략";
       if (/"ok":true/.test(String(ig)) && !/"dry":true/.test(String(ig))) {
         try { writeFileSync(IG_MARK, JSON.stringify({ at: Date.now(), id: saved.id, mode })); } catch (e) { log(`인스타 게시 시각 기록 실패: ${e.message}`); }
