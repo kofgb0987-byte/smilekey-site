@@ -21,6 +21,7 @@ const BOTS = [
   ["google-other", /Google-Extended|GoogleOther/i],
   ["bytespider", /Bytespider/i],
   ["amazonbot", /Amazonbot/i],
+  ["meta-fetch", /meta-externalfetcher/i], // robots.txt 를 안 따르는 메타 AI 가져오기(하루 약 700건, 2026-12-17) → 아래에서 403
   ["meta-ai", /meta-externalagent|FacebookBot/i],
   ["ccbot", /CCBot/i],
   ["mistral", /MistralAI-User/i],
@@ -99,6 +100,8 @@ export function middleware(req, event) {
         .finally(() => clearTimeout(timer)),
     );
   }
+  // robots.txt 로 막아도 계속 오는 메타 AI 수집은 화면을 만들지 않고 돌려보낸다(집계는 위에서 이미 함). 링크 미리보기(facebookexternalhit)는 그대로 둔다.
+  if (bot === "meta-fetch" || bot === "meta-ai") return new NextResponse("Forbidden", { status: 403, headers: { "x-bot": bot } });
   const res = NextResponse.next();
   if (bot) res.headers.set("x-bot", bot); // curl 검증용
   return res;
