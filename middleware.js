@@ -63,7 +63,10 @@ function kstNow() {
 
 export function middleware(req, event) {
   const ua = req.headers.get("user-agent") || "";
-  const bot = classify(ua);
+  let bot = classify(ua);
+  // 메타 AI 수집은 이름을 숨기고 브라우저인 척 온다(57.141.x.x, 12/19 확인: 이름으로 막은 것이 안 걸림) → 주소 대역으로 가린다. 링크 미리보기는 제외.
+  const ip0 = (req.headers.get("x-forwarded-for") || "").split(",")[0].trim();
+  if (ip0.startsWith("57.141.") && bot !== "fb-preview") bot = "meta-fetch";
 
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
