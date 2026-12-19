@@ -617,6 +617,12 @@ async function main() {
   const { id: media, link } = await publish(files, caption);
   fs.writeFileSync(postedFile, JSON.stringify({ at: new Date().toISOString(), id: post.id, title: post.title, ig: link, media }, null, 1));
   log(`게시 완료: ${link}`);
+  // 릴스(2026-12-19): 카드 묶음은 팔로워에게만 보여 새 사람이 못 본다 → 같은 카드를 세로 영상으로 릴스 탭에도 올린다. 사건·사고 글은 제외. 실패해도 게시 결과는 그대로.
+  let reel = "";
+  if (!cards.serious && !REPLACE && process.env.DAEGU_REEL !== "0") {
+    try { const { run: runReel } = await import("./daegu-reel.mjs"); const r = await runReel(dir); reel = r.link || r.skipped || ""; }
+    catch (e) { reel = `릴스 실패: ${String(e.message).slice(0, 120)}`; log(reel); }
+  }
   // 새 글이 올라간 것을 확인한 뒤에만 옛 글을 지운다. 대상은 이 글의 옛 게시물 하나뿐이다.
   if (old?.ig && old.ig !== link) {
     try {
@@ -629,7 +635,7 @@ async function main() {
       else log(`옛 게시물을 찾지 못해 그대로 둠: ${old.ig}`);
     } catch (e) { log(`옛 게시물 삭제 실패(직접 지워야 함): ${old.ig} — ${e.message}`); }
   }
-  return { ok: true, ig: link, dir };
+  return { ok: true, ig: link, ...(reel ? { reel } : {}), dir };
 }
 
 main()
